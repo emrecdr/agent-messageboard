@@ -243,7 +243,7 @@ const MESSAGE_COLUMNS: &str = "m.id, m.ts, m.from_agent, a.name, m.from_proj, m.
                                (SELECT MIN(sup.id) FROM messages sup WHERE sup.supersedes = m.id), \
                                m.urgent";
 
-/// The twelfth column: has *this reader* acknowledged this message.
+/// The column appended after [`MESSAGE_COLUMNS`]: has *this reader* acknowledged this message.
 ///
 /// **`MESSAGE_COLUMNS`'s promise stopped at column eleven, and two functions had already walked
 /// past it.** That constant says adding a column without adding it to [`row_to_message`] is a
@@ -265,7 +265,7 @@ fn read_column(agent_param: &str) -> String {
 /// [`row_to_message`] plus [`read_column`], for a query that selected both.
 ///
 /// The index lives here rather than at each call site, so it is one number in one place — which
-/// is what `MESSAGE_COLUMNS` already promised for the other eleven.
+/// is what `MESSAGE_COLUMNS` already promised for the columns it names.
 fn row_to_message_read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     let mut m = row_to_message(r)?;
     m.read = Some(r.get(14)?);
@@ -2076,26 +2076,24 @@ mod tests {
     }
 
     fn send_to(conn: &mut Connection, from: &Identity, to: &Address, subject: &str) -> i64 {
-        let r = resolve_recipient(conn, to, from).expect("resolve");
-        send(
-            conn,
-            from,
-            &Outgoing {
-                to: &r,
-                kind: "note",
-                subject,
-                body: "b",
-                thread: None,
-                ext_id: None,
-                supersedes: None,
-                urgent: false,
-            },
-        )
-        .expect("send")
+        send_note(conn, from, to, subject, false)
     }
 
     /// Like [`send_to`], but marks the message `--urgent` (D143) — so it reaches the mid-turn lane.
     fn send_urgent_to(conn: &mut Connection, from: &Identity, to: &Address, subject: &str) -> i64 {
+        send_note(conn, from, to, subject, true)
+    }
+
+    /// The shared body of [`send_to`] and [`send_urgent_to`], differing only in urgency. One
+    /// `Outgoing` literal instead of two, so the next field that struct gains lands in one place
+    /// here rather than two — the re-spelling pull D78 names, kept out of the fixtures.
+    fn send_note(
+        conn: &mut Connection,
+        from: &Identity,
+        to: &Address,
+        subject: &str,
+        urgent: bool,
+    ) -> i64 {
         let r = resolve_recipient(conn, to, from).expect("resolve");
         send(
             conn,
@@ -2108,7 +2106,7 @@ mod tests {
                 thread: None,
                 ext_id: None,
                 supersedes: None,
-                urgent: true,
+                urgent,
             },
         )
         .expect("send")
