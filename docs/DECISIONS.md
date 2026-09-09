@@ -8571,3 +8571,75 @@ window boundary, with `amb memory window --reopen`, so the seam is a recorded ac
 - **A Cargo feature to compile the layer out.** Proposed in the audit and cheap, but it answers a
   question nobody has asked: `AMB_VAULT` already switches the layer off at runtime (D35), and a
   build flag would add a second axis and a second CI matrix for no measured need.
+
+---
+
+## D149 · `amb` honours the host's `crossSessionInbound`, because it is a second door into the same room
+
+**Decided 2026-09-09.** Before delivering, the hook reads the host CLI's cross-session inbound
+policy across every settings scope and takes the strictest. `accept` (and absent) delivers exactly
+as before; `hold` renders one line naming the count and `amb inbox`; `refuse` renders nothing and
+`amb doctor` carries a row instead. Nothing suppressed is marked delivered. The settings key is a
+`Vendor` field, not a constant.
+
+### The problem it answers
+
+Claude Code grew its own cross-session inbox with a reader-side control — the user says whether
+mail from their other sessions may reach them. `amb` injects peer mail into the same context
+through a hook, and never looked at that setting. **So a reader who set `refuse` still received
+peer traffic, through us.** That is a consent control with a hole in it, and the hole is this
+tool.
+
+It is not a security boundary and this record does not claim one: `amb` is installed by the same
+person, and D98 already settles that message bodies are ordinary text. It is a *preference* the
+platform offers and we were quietly overriding — which is worse than not offering one, for the
+same reason a false comment is worse than an absent one.
+
+### Every value was read out of the shipped binary
+
+D111's bar, and `VENDOR-COMPATIBILITY.md` F7 records a claim about a vendor taken from
+documentation that turned out to be wrong. Verified 2026-09-09 against
+`/opt/homebrew/bin/claude`:
+
+- the schema enum is `["accept","hold","refuse"]`;
+- the binary carries its own severity table, `{accept:0, hold:1, refuse:2}`;
+- an unrecognised value is **held**: *"messages are held while it is present"*;
+- a repository *"may only tighten, so your own accept cannot override it"*, and managed settings
+  cannot be overridden at all.
+
+Those last two are one rule, which is why the implementation is a `max()` over the severity order
+rather than a precedence walk. `@google/gemini-cli`'s bundle contains no occurrence of
+`crossSession` at all, so `Vendor::inbound_setting` is `None` there as an **observation**.
+
+### `hold` cannot mean here what it means there, and the difference is structural
+
+The host's own wording is *"shown to your user in the transcript, not delivered to you"* — it has
+two channels and can use the other one. `amb` has exactly one: the model's context. There is no
+surface here that reaches the user without passing through the agent, so "the user sees it and the
+agent does not" is not a state this tool can produce.
+
+So `hold` renders the smallest honest thing — that mail exists, and the command that shows it.
+Not silence, which is what D130 refused; not the mail, which is what the reader asked not to be
+handed. Under `refuse` the reader has asked for silence explicitly, so the report moves to
+`amb doctor`, which is the command whose whole job is naming what fails quietly.
+
+**The known cost, stated rather than discovered:** a held notice repeats each turn while mail is
+unread, because nothing is marked delivered and so the back-off never advances. That is the right
+trade — charging a message an offer the reader never saw would retire it unread under `MAX_OFFERS`
+(D23), which is the silence this feature exists to close — but it is a cost, and one line per turn
+is not nothing.
+
+### What was rejected
+
+- **Suppressing silently under `hold`.** D130 refused exactly this: a reader cannot detect a
+  suppression that says nothing, and `amb` looking broken is a worse failure than one line.
+- **Marking suppressed mail delivered.** It would make the ledger say an offer was made, and
+  `sent` would report `handed` for mail nobody was handed.
+- **Reading the key on every hook invocation.** It is read after `render_all` returns something,
+  so the four `stat`s are paid only when there is actually mail to suppress.
+- **Hardcoding `crossSessionInbound`.** It is one vendor's spelling. `Vendor` is a table of
+  exactly this kind of value (D111), and reading Claude's key out of a Gemini settings file would
+  honour a control that CLI does not have.
+- **A `Vendor` field for the *shape* of the control** (where it lives, how it merges). One vendor
+  has it and one confirmed does not; D111's ordering is that an abstraction waits for a second
+  *confirmed different* case, which is still Cursor.

@@ -141,6 +141,25 @@ pub fn breaks_grammar(c: char) -> bool {
             | '\u{2066}'..='\u{2069}')
 }
 
+/// The one line a held inbox spends (D149).
+///
+/// **`hold` cannot mean what the host means by it, and saying so is the design.** Claude Code's
+/// own wording is *"shown to your user in the transcript, not delivered to you"* — it has two
+/// channels and can use the other one. `amb` has exactly one: the model's context. There is no
+/// surface here that reaches the user without passing through the agent, so "the user sees it and
+/// the agent does not" is not a state this tool can produce.
+///
+/// So `hold` renders the smallest honest thing: that mail exists, and the command that shows it.
+/// Not silence — D130 refused suppression a reader cannot detect — and not the mail itself, which
+/// is what the reader asked not to be handed. No subject, no sender, no body: those are the parts
+/// `hold` is about.
+pub fn held_notice(waiting: usize) -> String {
+    format!(
+        "[amb] {waiting} message(s) waiting, held rather than delivered \u{2014} this session's \
+         host is set to `crossSessionInbound: hold`. `amb inbox` shows them; nothing is lost."
+    )
+}
+
 /// Flatten anything that would break the line a *path-like* value is rendered on, and change
 /// nothing else.
 ///

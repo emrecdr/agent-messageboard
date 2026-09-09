@@ -43,7 +43,7 @@ amb send @ --subject "heads up" --body "starting on the capture path"
 amb claim src/capture/ --intent "two-tier capture"   # advisory; never blocks
 ```
 
-**Status: built and working.** 774 tests (776 on Linux), including multi-process concurrency and hook-safety
+**Status: built and working.** 777 tests (779 on Linux), including multi-process concurrency and hook-safety
 suites. `cargo test` runs them in about a second.
 
 ---
@@ -682,7 +682,7 @@ between commits, and scripts that scrape it get what they asked for.
 | `amb thread <id>` | The whole conversation, oldest first, from any message in it. **Marks nothing read** — and includes the root, which carries no `thread_id` of its own (D129) |
 | `amb agents [--live] [--project P]` | Who else is on the board |
 | `amb register [--name N]` | Set a display name. Optional |
-| `amb doctor` | What is wrong with this installation, especially what fails silently |
+| `amb doctor` | What is wrong with this installation, especially what fails silently — including a host `crossSessionInbound` policy that is holding or refusing mail (D149) |
 | `amb status` | What the board is *doing*: offers versus injections, what died unread, declared versus observed claims. Takes no arguments — every filter it could grow computes a number over a narrower population than the sentence beside it (D123) |
 | `amb send ... --supersedes <id>` | Retract an earlier message **of your own**: it stops being auto-injected, `amb inbox` still lists it, and reading it says what withdrew it. Also on `amb reply`. Withheld, never erased — D98 refuses to alter stored content (D140) |
 | `amb send ... --attach <path>` | Cite a file by a verifiable reference instead of pasting it: appends its path, exact size, and a **sha256** the reader checks with `sha256sum`. The bytes never touch the board, so a stale citation is detectable. Repeatable; also on `amb reply` (D142) |
@@ -941,7 +941,7 @@ has no global default: `cargo` resolves only inside a directory containing `rust
 ```bash
 cargo build                      # debug
 cargo build --release            # bundled SQLite; ~15s cold
-cargo test                       # all 774 tests (776 on Linux)
+cargo test                       # all 777 tests (779 on Linux)
 cargo clippy --all-targets       # lint policy lives in Cargo.toml, not a CI flag
 cargo fmt                        # `cargo fmt --check` is what the gate below runs
 ./tools/verify.sh                # every gate check in one command — ~30s after a change
@@ -1088,7 +1088,7 @@ each repo and is independent of this project. See [`docs/BRIEF.md`](docs/BRIEF.m
 
 | Read | For |
 |---|---|
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | **The specification.** D1–D148, each recording what was rejected and why |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | **The specification.** D1–D149, each recording what was rejected and why |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | Schema, CLI surface, addressing model — **the bus and claims half**; memory is `MEMORY-DESIGN.md` |
 | [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md) | The numbers the decisions rest on, and how to re-run them |
 | [`docs/RESEARCH.md`](docs/RESEARCH.md) | Prior art, patterns, and sources |

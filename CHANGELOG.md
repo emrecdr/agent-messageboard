@@ -96,6 +96,20 @@ and why the on-disk schema is deliberately not one of them.
 
 ### Changed
 
+- **`amb` honours the host's `crossSessionInbound` setting** (D149). Claude Code has a reader-side
+  control for mail from other sessions — `accept` / `hold` / `refuse` — and `amb` is a second
+  channel into the same context that never consulted it, so a reader who set `refuse` still
+  received peer mail through us. Delivery now takes the strictest policy across every settings
+  scope (a repo may only tighten; managed settings cannot be overridden; an unrecognised value
+  holds). `accept` and absent are byte-identical to before. `hold` renders one line naming the
+  count and `amb inbox`; `refuse` renders nothing and `amb doctor` reports it instead. Nothing
+  suppressed is marked delivered, so no message is charged an offer its reader never saw.
+
+  Every value was read out of the shipped `claude` binary, never its documentation (D111): the
+  enum, the severity table behind "a repo may only tighten", and the fail-closed rule for an
+  unrecognised value. `@google/gemini-cli` ships no such control, verified the same way, so
+  `Vendor::inbound_setting` is `None` there as an observation rather than an omission.
+
 - **`amb memory status` publishes its reach, and two of its zeros were zero by construction**
   (D148). `6 of 30 session(s) have entered this window` read as "young" and meant "narrow": of 49
   sessions that arrived over the window, 36 were in projects the vault has never held a note for

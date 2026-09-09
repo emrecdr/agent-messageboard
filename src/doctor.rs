@@ -223,6 +223,37 @@ pub fn schema_check(board: Option<i64>, binary: i64, exists: bool) -> Check {
     }
 }
 
+/// Report a host policy that suppresses delivery.
+///
+/// **`ok` on the default rather than silence, unlike the advisory lines elsewhere in this file.**
+/// Every other row here is printed at every health, because `doctor`'s contract is a complete
+/// list of what could be wrong — a check that vanishes when it passes cannot be distinguished
+/// from one that was never run, which is D89's rule on the surface built to answer it.
+fn inbound_check(policy: hooks::InboundPolicy) -> Check {
+    match policy {
+        hooks::InboundPolicy::Accept => Check::new(
+            "inbound",
+            Health::Ok,
+            "the host delivers mail from other sessions".to_string(),
+        ),
+        hooks::InboundPolicy::Hold => Check::new(
+            "inbound",
+            Health::Warn,
+            "`crossSessionInbound` is `hold`: mail is announced as a single line and not \
+             delivered. `amb inbox` still shows everything."
+                .to_string(),
+        ),
+        hooks::InboundPolicy::Refuse => Check::new(
+            "inbound",
+            Health::Warn,
+            "`crossSessionInbound` is `refuse`: no mail is put in front of this session at all, \
+             and that is what you asked for. Nothing is lost — `amb inbox` shows it. Set it to \
+             `accept` to resume delivery."
+                .to_string(),
+        ),
+    }
+}
+
 /// `amb` hooks the platform will run more than once per event.
 ///
 /// **The row D77 could have used and did not have.** Duplicated hooks make every injection happen
@@ -700,6 +731,16 @@ pub fn gather(now: f64, board: Option<&Path>) -> Report {
                 .filter_map(|(label, path)| hooks::read_settings(&path).ok().map(|v| (label, v)))
                 .collect();
             checks.push(duplicate_check(&hooks::duplicate_hooks(&loaded)));
+            // **`refuse` makes `amb` deliver nothing, on purpose, and a deliberate silence still
+            // has to be reportable** (D149). This is the one command whose job is to name what
+            // fails quietly, and a reader who forgot the setting — or inherited it from a repo or
+            // a managed policy — would otherwise see an inbox that simply never arrives.
+            checks.push(inbound_check(
+                vendor
+                    .inbound_setting
+                    .map(|k| hooks::inbound_policy(k, &loaded))
+                    .unwrap_or_default(),
+            ));
 
             let (installed, missing) = hooks::memory_hooks(v, vendor);
             checks.push(if missing.is_empty() {

@@ -1592,6 +1592,37 @@ fn hook_deliver(mode: &str, input: &serde_json::Value) -> Result<(), Error> {
     else {
         return Ok(());
     };
+
+    // **The reader's own policy, honoured on the one channel that bypasses it** (D149). Claude
+    // Code grew a cross-session inbox with an `accept`/`hold`/`refuse` control, and `amb` is a
+    // second route into the same context that never consulted it — so a reader who set `refuse`
+    // still received peer mail. Read here rather than at the top of the hook because it costs
+    // four `stat`s and this is the first line that knows there is anything to deliver.
+    let home = std::env::var("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let policy = hooks::effective_inbound_policy(vendor, &home, &cwd);
+    if !policy.delivers() {
+        // **Nothing is marked delivered, because nothing was delivered.** `emit` records the
+        // offer and the back-off counts it (D23); charging a message an offer the reader was
+        // never shown would retire it unread, which is the silence this project keeps finding.
+        //
+        // `Hold` still spends one line, `Refuse` spends none. The host's own wording for hold is
+        // "shown to your user in the transcript, not delivered to you", and `amb` cannot do that
+        // — the model's context is its only channel to a session, so there is no surface that
+        // reaches the user past the agent. One line is the closest honest rendering, and a
+        // silent hold would be exactly what D130 refused. Under `Refuse` the reader has asked for
+        // silence explicitly, so `amb doctor` carries the report instead.
+        if policy == hooks::InboundPolicy::Hold {
+            emit_hook_output(delivery::envelope(
+                event,
+                &delivery::held_notice(rendered.shown.len()),
+            ));
+        }
+        return Ok(());
+    }
+
     if is_start && mode == "monitor" {
         rendered.text.push_str(
             "\n\nFor immediate delivery, run `amb watch --timeout 300 --json` under your \

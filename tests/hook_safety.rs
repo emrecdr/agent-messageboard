@@ -1053,3 +1053,77 @@ fn the_stale_binary_notice_survives_a_reader_that_has_gone_away() {
     );
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
+
+/// The reader's `crossSessionInbound` policy decides whether `amb` delivers at all (D149).
+///
+/// **`amb` is a second channel into the same context the host's own control governs**, and it
+/// never consulted that control — so a reader who set `refuse` still received peer mail through
+/// us. This drives the real binary through a real settings file, because the defect was never in
+/// the policy arithmetic: it was that nothing read the file.
+///
+/// The `accept` row is the one that makes the others mean something. Without it these assertions
+/// would also pass on a build that had stopped delivering entirely.
+#[test]
+fn the_hosts_inbound_policy_decides_whether_mail_is_delivered() {
+    for (setting, expect_bodies, expect_notice) in [
+        (None, true, false),
+        (Some("accept"), true, false),
+        (Some("hold"), false, true),
+        (Some("refuse"), false, false),
+        // Unrecognised holds rather than delivers: the host's own rule, and failing open would be
+        // `amb` reading a value it cannot parse as permission.
+        (Some("sometimes"), false, true),
+    ] {
+        let b = Board::new();
+        b.run("uuid-alice", &["register", "--name", "alice"]);
+        b.run("uuid-bob", &["register", "--name", "bob"]);
+        b.run(
+            "uuid-alice",
+            &[
+                "send",
+                "bob",
+                "--subject",
+                "the subject",
+                "--body",
+                "the body",
+            ],
+        );
+        if let Some(v) = setting {
+            seed_settings(&b, &format!(r#"{{"crossSessionInbound":"{v}"}}"#));
+        }
+
+        let (code, out) = b.hook("uuid-bob", "turn", STOP);
+        assert_eq!(code, 0, "{setting:?}: a hook always exits 0");
+        let ctx = injected(&out).unwrap_or_default();
+
+        assert_eq!(
+            ctx.contains("the subject"),
+            expect_bodies,
+            "{setting:?}: delivery of the message itself: {ctx:?}"
+        );
+        assert_eq!(
+            ctx.contains("held rather than delivered"),
+            expect_notice,
+            "{setting:?}: the held notice: {ctx:?}"
+        );
+        if expect_notice {
+            assert!(
+                ctx.contains("amb inbox"),
+                "{setting:?}: a hold must still name the way to the mail: {ctx:?}"
+            );
+        }
+        if setting == Some("refuse") {
+            assert!(ctx.is_empty(), "refuse spends no context at all: {ctx:?}");
+        }
+
+        // **Nothing was marked delivered, so nothing was charged an offer it never got.** The
+        // back-off retires a message after MAX_OFFERS (D23); counting a suppressed injection
+        // would retire it unread, which is the silence this whole feature is about.
+        let sent = b.json("uuid-alice", &["sent"]);
+        assert_eq!(
+            sent["direct_handed"].as_u64().unwrap_or(0) > 0,
+            expect_bodies,
+            "{setting:?}: an offer is recorded only when one was made: {sent}"
+        );
+    }
+}

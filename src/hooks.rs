@@ -882,6 +882,103 @@ pub fn settings_sources(v: &Vendor, home: &Path, cwd: &Path) -> Vec<(String, Pat
     out
 }
 
+/// What the host CLI's owner has said about mail from other sessions (D149).
+///
+/// **Claude Code grew its own cross-session inbox, and `amb` is a second channel into the same
+/// context.** A reader who set `crossSessionInbound` to `refuse` has said, in the host's own
+/// words, that peer traffic must not reach them — and `amb` delivered anyway, because it never
+/// looked. That is a consent control with a hole in it, and the hole is us.
+///
+/// **Read out of the shipped binary, never the documentation** (D111, and F7 in
+/// `VENDOR-COMPATIBILITY.md` records a claim made from docs that was wrong). Verified against
+/// Claude Code at `/opt/homebrew/bin/claude` on 2026-09-09: the schema enum is
+/// `["accept","hold","refuse"]`, and the binary carries its own severity table
+/// `{accept:0, hold:1, refuse:2}` — which is what makes "a repo may only tighten" expressible as
+/// a maximum rather than a precedence walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum InboundPolicy {
+    /// Deliver as before. The default, and what an absent setting means.
+    #[default]
+    Accept,
+    /// Do not put the mail in front of the agent; say that it is waiting.
+    Hold,
+    /// Do not deliver, and do not spend the agent's context saying so.
+    Refuse,
+}
+
+impl InboundPolicy {
+    /// The host's own spelling, or `None` for a value this build does not recognise.
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "accept" => Some(Self::Accept),
+            "hold" => Some(Self::Hold),
+            "refuse" => Some(Self::Refuse),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Hold => "hold",
+            Self::Refuse => "refuse",
+        }
+    }
+
+    /// Whether any mail may be rendered into the agent's context at all.
+    pub fn delivers(self) -> bool {
+        self == Self::Accept
+    }
+}
+
+/// The effective policy across every settings scope, strictest wins.
+///
+/// **Pure, over already-read documents, so the tightening rule is testable without a filesystem**
+/// — the same split `duplicate_hooks` uses one function up.
+///
+/// Three rules, all taken from the host's own strings:
+///
+/// - **Strictest wins**, because a repository "may only tighten" and a managed policy cannot be
+///   overridden by a user's `accept`. A maximum over the severity table expresses both at once,
+///   and is why [`InboundPolicy`] derives `Ord` with the variants in that order.
+/// - **An unrecognised value is `Hold`, not `Accept`.** The host says *"messages are held while
+///   it is present"*. Failing open on a value we do not understand would be `amb` deciding that
+///   a setting it cannot read means permission.
+/// - **An absent setting is `Accept`**, which keeps every existing installation byte-identical.
+pub fn inbound_policy(key: &str, sources: &[(String, Value)]) -> InboundPolicy {
+    sources
+        .iter()
+        .filter_map(|(_, doc)| doc.get(key))
+        .map(|v| {
+            v.as_str()
+                .and_then(InboundPolicy::parse)
+                .unwrap_or(InboundPolicy::Hold)
+        })
+        .max()
+        .unwrap_or_default()
+}
+
+/// Read every settings scope and reduce them to one policy.
+///
+/// The imperative shell over [`inbound_policy`]. A file that is absent, empty or unparseable
+/// contributes nothing — `read_settings` already answers `{}` for the first two, and an
+/// unreadable one is skipped rather than fatal, because a hook that refuses to deliver mail
+/// because a *different* tool's settings file is malformed would be D9's failure wearing a
+/// safety argument.
+pub fn effective_inbound_policy(v: &Vendor, home: &Path, cwd: &Path) -> InboundPolicy {
+    // A vendor with no such control delivers, and reads nothing: the key belongs to the CLI, so
+    // looking for Claude's spelling in a Gemini settings file would honour a control Gemini does
+    // not have. This is also the early return that keeps the four `stat`s off every other vendor.
+    let Some(key) = v.inbound_setting else {
+        return InboundPolicy::Accept;
+    };
+    let loaded: Vec<(String, Value)> = settings_sources(v, home, cwd)
+        .into_iter()
+        .filter_map(|(label, path)| read_settings(&path).ok().map(|doc| (label, doc)))
+        .collect();
+    inbound_policy(key, &loaded)
+}
+
 /// One `amb` hook command that will run more than once per event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicateHook {
@@ -1436,6 +1533,7 @@ mod tests {
 
     /// A vendor that is not Claude, so the seam is asserted rather than assumed.
     const OTHER: crate::vendors::Vendor = crate::vendors::Vendor {
+        inbound_setting: None,
         id: "other",
         label: "Other CLI",
         config_dir: ".other",
@@ -2216,6 +2314,74 @@ mod tests {
     /// trap M27 names, where an absence-only assertion proves nothing unless the enclosing block
     /// rendered. Here `Keep`-on-a-document-with-none and `Remove` assert an absence, and
     /// `Keep`-on-a-document-with-them and `Add` prove the mechanism can produce one at all.
+    /// The host's own tightening rule, as a truth table (D149).
+    ///
+    /// **Every value here was read out of the shipped `claude` binary, not its documentation**
+    /// (D111). The enum is `["accept","hold","refuse"]` and the binary carries the severity table
+    /// `{accept:0, hold:1, refuse:2}` — which is what licenses `max()` here instead of a
+    /// precedence walk, and what makes *"a repo may only tighten, so your own accept cannot
+    /// override it"* and *"your own accept cannot override managed policy"* the same rule.
+    ///
+    /// The unrecognised-value row is the one worth arguing about, and the host settles it: *"a
+    /// settings file has an unrecognized value … messages are held while it is present"*. Failing
+    /// open would be `amb` reading a setting it does not understand as permission.
+    #[test]
+    fn the_strictest_inbound_setting_across_scopes_wins() {
+        let doc = |v: &str| json!({ "crossSessionInbound": v });
+        let at = |label: &str, v: &str| (label.to_string(), doc(v));
+
+        for (label, sources, expected) in [
+            ("nothing set anywhere", vec![], InboundPolicy::Accept),
+            (
+                "a document with no such key",
+                vec![("user".to_string(), json!({ "model": "opus" }))],
+                InboundPolicy::Accept,
+            ),
+            ("user alone", vec![at("user", "hold")], InboundPolicy::Hold),
+            (
+                "a repo may tighten a user's accept",
+                vec![at("user", "accept"), at("project", "refuse")],
+                InboundPolicy::Refuse,
+            ),
+            (
+                "and a user's accept cannot loosen a repo's hold",
+                vec![
+                    at("managed", "accept"),
+                    at("project", "hold"),
+                    at("user", "accept"),
+                ],
+                InboundPolicy::Hold,
+            ),
+            (
+                "managed policy is not overridable",
+                vec![at("managed", "refuse"), at("user", "accept")],
+                InboundPolicy::Refuse,
+            ),
+            (
+                "an unrecognised value holds rather than delivers",
+                vec![at("user", "yes-please")],
+                InboundPolicy::Hold,
+            ),
+            (
+                "and a wrong type is not a value either",
+                vec![("user".to_string(), json!({ "crossSessionInbound": true }))],
+                InboundPolicy::Hold,
+            ),
+        ] {
+            assert_eq!(
+                inbound_policy("crossSessionInbound", &sources),
+                expected,
+                "{label}"
+            );
+        }
+
+        // Only `accept` delivers, and it is the default — so every existing install is unchanged.
+        assert!(InboundPolicy::Accept.delivers());
+        assert!(!InboundPolicy::Hold.delivers());
+        assert!(!InboundPolicy::Refuse.delivers());
+        assert_eq!(InboundPolicy::default(), InboundPolicy::Accept);
+    }
+
     #[test]
     fn omitting_the_memory_flag_preserves_whatever_is_installed() {
         let with = plan_install(&json!({}), "/bin/amb", Mode::Turn, true).settings;

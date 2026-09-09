@@ -75,6 +75,21 @@ pub struct Vendor {
     /// A machine-managed settings file the platform ships, if any. Absolute, and
     /// platform-specific: a path that does not exist is simply skipped by every caller.
     pub managed_settings: Option<&'static str>,
+    /// The settings key by which this CLI's owner governs mail from other sessions, if it has one.
+    ///
+    /// **`amb` is a second channel into the context that key governs** (D149). Claude Code grew
+    /// its own cross-session inbox with an `accept`/`hold`/`refuse` control; a reader who set
+    /// `refuse` was still handed peer mail by us, because nothing looked. The key is data rather
+    /// than a constant for the same reason every other spelling here is: it belongs to the
+    /// vendor, and a Claude key read out of a Gemini settings file would be honouring a control
+    /// that CLI does not have.
+    ///
+    /// **Both values verified against the shipped binaries on 2026-09-09** (D111, and F7 records
+    /// what happens when this is taken from documentation instead). `claude` carries the enum
+    /// `["accept","hold","refuse"]` and a severity table `{accept:0, hold:1, refuse:2}`;
+    /// `@google/gemini-cli`'s bundle contains no occurrence of `crossSession` at all, so `None`
+    /// is an observation and not an omission.
+    pub inbound_setting: Option<&'static str>,
     pub events: Events,
     /// Which tool calls the memory hook is asked about, in this CLI's **own** tool names.
     ///
@@ -130,6 +145,7 @@ pub const CLAUDE_CODE: Vendor = Vendor {
     local_settings_file: Some("settings.local.json"),
     // macOS path; other platforms differ, and a missing file is skipped rather than reported.
     managed_settings: Some("/Library/Application Support/ClaudeCode/managed-settings.json"),
+    inbound_setting: Some("crossSessionInbound"),
     events: Events {
         session_start: "SessionStart",
         turn_end: "Stop",
@@ -189,6 +205,7 @@ pub const GEMINI_CLI: Vendor = Vendor {
     // No `.local` variant and no managed-settings file are documented or present.
     local_settings_file: None,
     managed_settings: None,
+    inbound_setting: None,
     events: Events {
         session_start: "SessionStart",
         turn_end: "AfterAgent",
@@ -472,6 +489,7 @@ pub fn parse_manifest(doc: &Value, known: &[&'static Vendor]) -> Result<Vendor, 
         settings_file,
         local_settings_file: opt(doc, "local_settings_file"),
         managed_settings: opt(doc, "managed_settings"),
+        inbound_setting: opt(doc, "inbound_setting"),
         events,
         tool_matcher: opt(doc, "tool_matcher"),
         edit_tools: Box::leak(edit_tools.into_boxed_slice()),
@@ -689,6 +707,35 @@ mod tests {
     ///
     /// The absence half is the load-bearing one: an assertion that Gemini's matcher merely
     /// *contains* its own names would pass on a matcher that also carried Claude's.
+    /// The inbound control is one vendor's and is absent from the other, observed not assumed.
+    ///
+    /// **Both halves were read out of the shipped binaries** (D111). `claude` carries
+    /// `crossSessionInbound` with the enum `["accept","hold","refuse"]`;
+    /// `@google/gemini-cli`'s bundle contains no occurrence of `crossSession` at all. So `None`
+    /// here is an observation, and a Gemini install reads no such key rather than looking for
+    /// Claude's spelling in `~/.gemini/settings.json` — which is F7's failure exactly: a claim
+    /// about one vendor made from another's vocabulary.
+    #[test]
+    fn only_the_vendor_that_ships_an_inbound_control_declares_one() {
+        let by = |id: &str| by_id(id).expect("shipped");
+        assert_eq!(
+            by("claude-code").inbound_setting,
+            Some("crossSessionInbound")
+        );
+        assert_eq!(
+            by("gemini-cli").inbound_setting,
+            None,
+            "gemini ships no cross-session inbound control; declaring one would honour a \
+             setting the CLI does not have"
+        );
+        // At least one vendor must declare it, or the whole mechanism is unreachable and its
+        // tests pass against a feature nothing can turn on (D91).
+        assert!(
+            VENDORS.iter().any(|v| v.inbound_setting.is_some()),
+            "no shipped vendor governs inbound mail, so D149's branch is dead code"
+        );
+    }
+
     #[test]
     fn each_vendors_matcher_is_written_in_its_own_tool_vocabulary() {
         let claude = CLAUDE_CODE

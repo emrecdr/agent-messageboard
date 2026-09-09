@@ -36,6 +36,9 @@ was asked for" is a smaller claim than it looks.
 | F11 | ADK identity must be `session.id`, not `invocation_id` — `AgentTool` can create a new `InvocationContext` | **unverified** | ADK discussions; needs a running ADK |
 | F12 | There is **no cross-vendor hook standard to target**, by design | **verified from docs** | Agent Plugins 1.0 excludes hook behavior; Anthropic not a maintainer |
 | F13 | D11's withdrawal condition does **not** fire for ADK | **verified** | condition reads "no hook mechanism at all"; ADK has one, in-process |
+| F14 | Claude Code governs peer mail with `crossSessionInbound`: enum `["accept","hold","refuse"]`, severity `{accept:0, hold:1, refuse:2}`, unrecognised values held | **verified from the shipped binary** | `strings /opt/homebrew/bin/claude`, 29 occurrences; 2026-09-09 (D149) |
+| F15 | Gemini CLI ships **no** cross-session inbound control | **verified from the shipped bundle** | `@google/gemini-cli` bundle: zero occurrences of `crossSession`; 2026-09-09 |
+| F16 | `Vendor` now carries the inbound key, so the control is data rather than a hardcoded Claude spelling | **verified** | `Vendor::inbound_setting`; `only_the_vendor_that_ships_an_inbound_control_declares_one` |
 
 ## What was examined, and what was not
 
