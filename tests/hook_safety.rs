@@ -216,6 +216,56 @@ fn install_then_uninstall_round_trips_a_real_settings_file() {
     );
 }
 
+/// **The symlink rule at the outermost layer, which is the one M20 says to suspect first.**
+///
+/// `write_if_unchanged` asserts this against the library. This drives the shipped binary, because
+/// a settings file that is a symlink into a dotfile repository is the configuration the defect
+/// actually occurs on, and a library test cannot see an installer that resolves the path itself.
+///
+/// Both halves are asserted here for the same reason they were one defect: `rename` publishes a
+/// new inode at the target, so following the link and carrying the mode are the two things that
+/// together make the write indistinguishable from an edit of the repository's own file.
+#[cfg(unix)]
+#[test]
+fn install_writes_through_a_symlinked_settings_file_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Board::new();
+    let repo = b.home.join("dotfiles");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+    let target = repo.join("settings.json");
+    std::fs::write(&target, r#"{"model":"opus"}"#).expect("seed");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let link = b.home.join(".claude").join("settings.json");
+    std::fs::create_dir_all(link.parent().expect("parent")).expect("mkdir");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+    b.run("uuid-a", &["install", "--mode", "turn"]);
+
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("the link's own metadata")
+            .file_type()
+            .is_symlink(),
+        "install replaced the symlink; whatever owns the target is now orphaned"
+    );
+    let through = std::fs::read_to_string(&target).expect("read target");
+    assert!(
+        through.contains("amb hook turn"),
+        "the hooks landed somewhere other than the link's target: {through}"
+    );
+    assert!(
+        through.contains("opus"),
+        "the target's own settings were lost: {through}"
+    );
+    let mode = std::fs::metadata(&target)
+        .expect("stat")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "install widened the mode to {mode:o}");
+}
+
 #[test]
 fn installing_does_not_create_a_board() {
     // What makes a machine-wide install safe: after `amb install`, every session on the machine

@@ -1293,8 +1293,55 @@ fn settings_tmp(path: &Path) -> std::path::PathBuf {
     path.with_extension(format!("json.amb-tmp.{}", std::process::id()))
 }
 
+/// How many links [`resolve_link`] follows before writing where it has got to.
+///
+/// A bound rather than a visited-set: a cycle is the only way to exceed it, and the answer for a
+/// cycle and for a pathologically deep chain is the same one — write at the last name resolved,
+/// which is what `File::create` through the link would have done anyway.
+const MAX_LINK_HOPS: usize = 16;
+
+/// The file a settings path ultimately names.
+///
+/// **`rename` publishes a *name*, so it replaces a symlink instead of writing through it** — and
+/// `~/.claude/settings.json` is a symlink into a dotfile repository on a great many machines.
+///
+/// The asymmetry is what hid this. Every *read* on this path goes through `fs::read_to_string`,
+/// which follows links, so the compare-and-swap below was reading the repository's copy while the
+/// rename buried it under a new regular file. Nothing failed, and the repository reported a clean
+/// tree because its file genuinely had not been touched — then the next re-stow restored the link
+/// and removed every amb hook on the machine at once. A silent delivery loss (D9's failure class)
+/// arriving through the installer rather than through a hook.
+///
+/// Returns `path` unchanged when it is not a link, including when nothing exists there at all.
+///
+/// **A *hard* link is not covered, and cannot be while the write stays atomic.** `rename` publishes
+/// a new inode at the resolved name, so a second name for the same file keeps the old contents. The
+/// alternative — truncating and writing in place — preserves the inode and gives up the guarantee
+/// the fsync above exists for: a crash mid-write would leave the host CLI's entire configuration
+/// empty. That trade is settled in favour of atomicity, which is why the mode is carried across
+/// explicitly below rather than inherited from the inode.
+fn resolve_link(path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    for _ in 0..MAX_LINK_HOPS {
+        let Ok(next) = std::fs::read_link(&cur) else {
+            // Not a link, or nothing there: this is the name to write.
+            return cur;
+        };
+        cur = match (next.is_absolute(), cur.parent()) {
+            (true, _) | (false, None) => next,
+            // A relative target is relative to the directory holding the *link*, never to the cwd.
+            (false, Some(dir)) => dir.join(next),
+        };
+    }
+    cur
+}
+
 /// Write settings back, but only if the file still holds `seen`. Returns whether it wrote.
 fn write_if_unchanged(path: &Path, value: &Value, seen: Option<&str>) -> Result<bool> {
+    // Everything below acts on the file this path *names* rather than on the path itself, so a
+    // symlinked settings file is written through instead of replaced. See [`resolve_link`].
+    let target = resolve_link(path);
+    let path = target.as_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io(format!("creating {}", parent.display())))?;
     }
@@ -1319,6 +1366,26 @@ fn write_if_unchanged(path: &Path, value: &Value, seen: Option<&str>) -> Result<
         // opposite kind of file; this one is neither amb's nor disposable.
         f.sync_all()
             .map_err(io(format!("flushing {}", tmp.display())))?;
+    }
+
+    // **The mode belongs to the file, and `File::create` above does not know that.** A fresh inode
+    // carries the process umask, so a settings file its owner had narrowed to 0600 was published
+    // back at 0644 — world-readable, on a file that holds API keys, with nothing printed. Carrying
+    // the mode onto the temp file before the rename is what makes the replacement indistinguishable
+    // from an edit.
+    //
+    // Only ever *preserved*, never imposed: a settings file that does not exist yet is left to the
+    // umask, because narrowing a file amb is creating for the first time is a policy this tool has
+    // no standing to set. `fs::metadata` follows links, so this reads the target's mode.
+    //
+    // A chmod failure is swallowed, matching `memory::write` and `db::restrict`: a filesystem with
+    // no Unix modes still installs, and refusing to write hooks because the permissions could not
+    // be carried over would trade a hardening for an outage.
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
     }
 
     // **The backup is taken before the check, deliberately, and this ordering was measured.**
@@ -2722,6 +2789,74 @@ mod tests {
         let backup =
             std::fs::read_to_string(path.with_extension("json.amb-backup")).expect("backup exists");
         assert!(backup.contains("\"before\""), "got {backup}");
+    }
+
+    /// **A symlinked settings file is written *through*, not replaced.**
+    ///
+    /// `~/.claude/settings.json` is a symlink into a dotfile repository on a great many machines.
+    /// `rename` publishes a name, so it replaces the *link* rather than the file the link names:
+    /// the hooks land in a new regular file, the repository's copy keeps its old contents, and
+    /// `git status` there reports nothing at all. The next re-stow restores the link and every amb
+    /// hook on the machine disappears at once — a silent delivery loss, which is the failure class
+    /// D9 exists to prevent, arriving through the installer rather than through a hook.
+    ///
+    /// Reproduced against the real binary before this test existed: five hook entries in the
+    /// orphan, zero in the dotfile repo, and the repo reporting a clean tree.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_file_is_followed_rather_than_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("dotfiles");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        let target = repo.join("settings.json");
+        std::fs::write(&target, "{\"model\": \"opus\"}\n").expect("seed");
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        apply(&link, false, |cur| {
+            plan_install(cur, "/usr/local/bin/amb", Mode::Turn, false)
+        })
+        .expect("apply");
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("the link's own metadata")
+                .file_type()
+                .is_symlink(),
+            "the symlink was replaced by a regular file, orphaning whatever owns the target"
+        );
+        let through = std::fs::read_to_string(&target).expect("target readable");
+        assert!(
+            through.contains("hooks"),
+            "the hooks landed somewhere other than the link's target: {through}"
+        );
+    }
+
+    /// **The write preserves the settings file's mode.**
+    ///
+    /// `File::create` plus `rename` publishes a *new* inode carrying the process umask, so a
+    /// settings file its owner had narrowed to 0600 comes back 0644 — world-readable, on a file
+    /// that holds API keys. Nothing fails and nothing is printed.
+    ///
+    /// The same function already gets this right one line up, by accident: `fs::copy` preserves
+    /// the mode onto the backup, so before this fix a 0600 settings file left a 0600 *backup*
+    /// sitting beside a 0644 original.
+    #[cfg(unix)]
+    #[test]
+    fn the_write_preserves_the_settings_files_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\"model\": \"opus\"}\n").expect("seed");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        apply(&path, false, |cur| {
+            plan_install(cur, "/usr/local/bin/amb", Mode::Turn, false)
+        })
+        .expect("apply");
+
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the mode was widened to {mode:o}");
     }
 
     /// No temp file is left behind once a retry succeeds.
