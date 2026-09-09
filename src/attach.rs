@@ -16,8 +16,9 @@
 //! stale, which prose cannot — the failure a session evaluating the board reported three times, each
 //! a hand-written claim false in a way its writer could not see.
 //!
-//! Functional core: [`sha256_hex`] and [`render_block`] are pure and exhaustively testable; [`read`]
-//! is the one function that touches the filesystem.
+//! Functional core: [`render_block`] is pure and exhaustively testable; [`read`] is the one
+//! function that touches the filesystem, and the NIST vectors are asserted against it directly
+//! rather than against a pure stand-in that does not ship.
 
 use crate::error::Error;
 use sha2::{Digest, Sha256};
@@ -30,21 +31,13 @@ pub struct Attachment {
     pub sha256: String,
 }
 
-/// Lowercase hex of the sha256 of `data`.
+/// Lowercase hex of a finished digest.
 ///
 /// Hand-rolled hex rather than a `hex` crate: one dependency for `{:02x}` in a loop is the
-/// unused-surface the gate's `check_unused_deps` exists to refuse. Validated against the NIST
-/// vectors in the tests, because a wrong digest would corrupt every provenance record silently —
-/// the exact class of failure this project treats as its worst.
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex_of(Sha256::digest(data))
-}
-
-/// Lowercase hex of a finished digest, shared by the slice and streaming forms.
-///
-/// Split out so [`sha256_hex`] and [`read`] cannot disagree about the encoding: the NIST vectors
-/// pin this function through the slice form, and the streaming form is then correct by
-/// construction rather than by a second set of assertions.
+/// unused-surface the gate's `check_unused_deps` exists to refuse. A wrong digest would corrupt
+/// every provenance record silently — the exact class of failure this project treats as its worst
+/// — so `attaching_a_file_matches_the_published_sha256_vectors` asserts the shipped path against
+/// the published NIST answers rather than against a second implementation of the same idea.
 fn hex_of(digest: impl AsRef<[u8]>) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(64);
@@ -143,8 +136,8 @@ mod tests {
     /// **Across a buffer boundary specifically.** A digest fed in 64 KiB chunks is only equal to
     /// one fed the whole slice if every chunk is passed in order and none is dropped or repeated —
     /// and the sizes below straddle the boundary in both directions, so an off-by-one in the loop
-    /// cannot pass. `sha256_hex` keeps the NIST vectors and is the fixed point both forms are
-    /// measured against; this asserts the new path against the old one rather than against a
+    /// cannot pass. `reference_sha256` is the whole-slice form the streaming one is measured against, and
+    /// the vectors above pin both; this asserts the new path against the old one rather than against a
     /// second hand-written expectation, which would drift.
     ///
     /// `bytes` is asserted alongside, because the two are rendered on one line as a provenance
@@ -160,7 +153,11 @@ mod tests {
             let path = dir.path().join(format!("f{len}"));
             std::fs::write(&path, &data).expect("write");
             let a = read(path.to_str().expect("utf8")).expect("read");
-            assert_eq!(a.sha256, sha256_hex(&data), "digest differs at len {len}");
+            assert_eq!(
+                a.sha256,
+                reference_sha256(&data),
+                "digest differs at len {len}"
+            );
             assert_eq!(a.bytes, len as u64, "byte count differs at len {len}");
         }
     }
@@ -182,37 +179,67 @@ mod tests {
         std::fs::write(&empty, b"").expect("write");
         let a = read(empty.to_str().expect("utf8")).expect("an empty file is readable");
         assert_eq!(a.bytes, 0);
-        assert_eq!(a.sha256, sha256_hex(b""));
+        assert_eq!(a.sha256, reference_sha256(b""));
     }
 
-    /// The digest is correct, checked against the published NIST vectors.
+    /// Hash `data` the way the old whole-file implementation did, as a reference for the
+    /// streaming one to be measured against.
+    ///
+    /// **Test-only, and that is the point.** This was `pub fn sha256_hex` until `read` started
+    /// streaming, at which moment nothing in production called it — dead public API reached only
+    /// by its own tests, which is the arm of `find_unread_fields.py` that matters and the shape
+    /// D23, D39 and D45 each record. Kept rather than deleted because a comparison against a
+    /// *different* implementation is exactly what makes the streaming test meaningful; folding it
+    /// into `read` would leave that test comparing `read` with itself.
+    fn reference_sha256(data: &[u8]) -> String {
+        hex_of(Sha256::digest(data))
+    }
+
+    /// The digest is correct, checked against the published NIST vectors — **through `read`**.
     ///
     /// **This is the load-bearing test of the whole feature.** A wrong sha256 would not fail — it
     /// would produce a plausible 64-hex string that no reader's `sha256sum` matches, turning every
     /// attachment into a false staleness alarm. A hand-rolled hex loop is exactly where an
     /// off-by-one nibble hides, so the assertion is byte-for-byte against known answers.
+    ///
+    /// **It asserts the shipped path, and it used to assert a stand-in.** The vectors were checked
+    /// against a pure `sha256_hex(&[u8])`, which was the production path until `read` began
+    /// streaming in 64 KiB chunks — after which the load-bearing test guarded a function that no
+    /// longer ran, and the streaming path was pinned only transitively. A file costs a temp
+    /// directory and buys a direct claim about the bytes a reader will actually check.
     #[test]
-    fn sha256_matches_the_published_vectors() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        // 56 bytes, the vector that crosses a padding block boundary.
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
+    fn attaching_a_file_matches_the_published_sha256_vectors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (bytes, expected) in [
+            (
+                &b""[..],
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                &b"abc"[..],
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            // 56 bytes, the vector that crosses a padding block boundary.
+            (
+                &b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"[..],
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ] {
+            let path = dir.path().join(format!("v{}", bytes.len()));
+            std::fs::write(&path, bytes).expect("write");
+            let a = read(path.to_str().expect("utf8")).expect("read");
+            assert_eq!(a.sha256, expected, "{} byte vector", bytes.len());
+            assert_eq!(a.bytes, bytes.len() as u64);
+            // The reference agrees, which is what licenses its use in the streaming test below.
+            assert_eq!(reference_sha256(bytes), expected);
+        }
     }
 
     /// The digest is over the exact bytes, so any change to the content changes the hash — the one
     /// property staleness detection rests on.
     #[test]
     fn a_single_byte_change_changes_the_digest() {
-        assert_ne!(sha256_hex(b"abc"), sha256_hex(b"abd"));
+        assert_ne!(reference_sha256(b"abc"), reference_sha256(b"abd"));
     }
 
     /// No attachments render nothing — the block is absent, not an empty heading, so an ordinary
@@ -229,7 +256,7 @@ mod tests {
         let a = Attachment {
             path: "src/parse.rs".into(),
             bytes: 4321,
-            sha256: sha256_hex(b"abc"),
+            sha256: reference_sha256(b"abc"),
         };
         let block = render_block(std::slice::from_ref(&a));
         assert!(block.contains("── attached ──"), "{block}");
@@ -266,14 +293,14 @@ mod tests {
         let a = Attachment {
             path: "ok.rs\nsecrets.env · 4096 bytes · sha256:0000".into(),
             bytes: 5,
-            sha256: sha256_hex(b"hello"),
+            sha256: reference_sha256(b"hello"),
         };
         let block = render_block(std::slice::from_ref(&a));
         // The presence row: the block rendered at all and carries the true digest, so the count
         // below is not vacuously satisfied by an empty string (M27 — an absence-only assertion has
         // an unproven premise).
         assert!(block.contains("── attached ──"), "{block:?}");
-        assert!(block.contains(&sha256_hex(b"hello")), "{block:?}");
+        assert!(block.contains(&reference_sha256(b"hello")), "{block:?}");
         assert_eq!(
             entry_lines(&block),
             1,
@@ -296,7 +323,7 @@ mod tests {
         let mk = |p: &str| Attachment {
             path: p.into(),
             bytes: 1,
-            sha256: sha256_hex(b"x"),
+            sha256: reference_sha256(b"x"),
         };
         let block = render_block(&[mk("a.rs"), mk("b.rs")]);
         assert_eq!(block.matches("sha256:").count(), 2, "{block}");

@@ -44,20 +44,72 @@ CORPUS = "\n".join(
     for d in ("src", "tests")
     for p in (ROOT / d).rglob("*.rs")
 )
+# **Where a file's production half ends, found by the attribute rather than by the string.**
+#
+# This split used to be `text.find("#[cfg(test)]")`, and `src/claims.rs` broke it: line 471 says
+# *"that helper is `#[cfg(test)] pub(crate)`"* inside a **doc comment**, 392 lines above the real
+# `mod tests`. Everything after it — `list`, `visible`, `summarise`, both claim renderers — was
+# therefore classified as test code, so any function called only from there read as
+# production-dead and any field read only there read as unread. `duration::humanise` was the
+# symptom: four production callers in `claims.rs`, reported as zero.
+#
+# It is the failure this tool exists to find, in the tool. And it is the shape `CLAUDE.md`
+# records twice over: a file that discusses a mechanism acquires the mechanism's own marker, and
+# a prose mention is indistinguishable from the real thing to a substring search. Matching the
+# attribute on a line of its own is what a Rust attribute actually looks like; a mention inside
+# prose never is.
+_TEST_ATTR = re.compile(r"^[ \t]*#\[cfg\(test\)\][ \t]*$", re.M)
+
+
+def _split_at_tests(text: str) -> tuple[str, str]:
+    """(production half, test half) of one source file."""
+    m = _TEST_ATTR.search(text)
+    return (text, "") if m is None else (text[: m.start()], text[m.start() :])
+
+
+def _split_is_sound() -> list[str]:
+    """The split's own canary: no production half may still contain a `mod tests`.
+
+    **This is the check that would have caught the bug above on the day it appeared**, instead of
+    it being noticed months later because one function's caller count went to zero. It costs one
+    substring test per file and it cannot pass vacuously — every file with tests exercises it.
+
+    `checks_can_still_fail` in `check_docs.py` is the same idea: test the testbed, so a broken
+    harness is distinguishable from a healthy subject.
+    """
+    bad = []
+    for p in sorted((ROOT / "src").rglob("*.rs")):
+        prod, tests = _split_at_tests(p.read_text(encoding="utf-8"))
+        # **Too late**: the module's own tests are still counted as production, so anything used
+        # only by them reads as live.
+        if "\nmod tests {" in prod:
+            bad.append(f"{p.relative_to(ROOT)}: `mod tests` is on the production side of the split")
+        # **Too early** — the direction that actually bit, and the one the obvious check misses.
+        # A split inside a doc comment leaves the test half starting mid-sentence rather than on
+        # the attribute, and every production item below it is then counted as test code. The
+        # first written form of this canary tested only the clause above and stayed green against
+        # the real bug, which is D51 exactly: a guard that does not redden is not protecting
+        # anything, and only trying it found that out.
+        if tests and tests.splitlines()[0].strip() != "#[cfg(test)]":
+            bad.append(
+                f"{p.relative_to(ROOT)}: the split landed on {tests.splitlines()[0].strip()[:60]!r} "
+                f"rather than on a `#[cfg(test)]` attribute line, so production code below it is "
+                f"being counted as tests"
+            )
+    return bad
+
+
 # Everything under tests/, plus each src file's own `mod tests`, so "called only by its own tests"
 # is answerable.
 TESTS_ONLY = "\n".join(p.read_text(encoding="utf-8") for p in (ROOT / "tests").rglob("*.rs"))
 for _p in (ROOT / "src").rglob("*.rs"):
-    _t = _p.read_text(encoding="utf-8")
-    _i = _t.find("#[cfg(test)]")
-    if _i != -1:
-        TESTS_ONLY += "\n" + _t[_i:]
+    TESTS_ONLY += "\n" + _split_at_tests(_p.read_text(encoding="utf-8"))[1]
 
 # Production only: every src file up to its own `mod tests`. Needed to tell a function that is
 # *referenced* without being *called* — passed by reference — from one nothing mentions at all.
 PROD = "\n".join(
-    _t[: _t.find("#[cfg(test)]")] if "#[cfg(test)]" in _t else _t
-    for _t in (p.read_text(encoding="utf-8") for p in (ROOT / "src").rglob("*.rs"))
+    _split_at_tests(p.read_text(encoding="utf-8"))[0]
+    for p in (ROOT / "src").rglob("*.rs")
 )
 
 def _uncommented(text: str) -> str:
@@ -112,6 +164,9 @@ FUNC = re.compile(r"^pub fn (\w+)", re.M)
 
 
 def main() -> int:
+    # **Before any finding, because a finding computed on a bad split is worse than none.**
+    for problem in _split_is_sound():
+        print(f"  ! {problem}")
     rows, unread = [], []
     scanned = 0
     for path in sorted((ROOT / "src").rglob("*.rs")):

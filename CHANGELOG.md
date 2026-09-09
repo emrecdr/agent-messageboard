@@ -96,6 +96,16 @@ and why the on-disk schema is deliberately not one of them.
 
 ### Changed
 
+- **`tools/find_unread_fields.py` was counting 392 lines of `src/claims.rs` as test code.** It
+  split production from tests on the first *substring* `#[cfg(test)]`, and line 471 of that file
+  mentions the attribute inside a **doc comment** — 392 lines above the real `mod tests`. So any
+  function called only from that region read as production-dead: `duration::humanise` has four
+  callers there and was reported as having none. The split now matches the attribute on a line of
+  its own, and a canary fires if it ever lands anywhere else. The first version of that canary
+  checked only the opposite direction and stayed green against the real bug, which is D51's rule
+  applying to the guard being written.
+
+
 - **`amb claims` collapses lapsed rows into a count** (D147). Measured on the real board: 25 rows,
   of which 3 were live. `--all-time` spells them out. **The selection is untouched** — `--json` is
   byte-identical and `--live` still filters — because filtering the query would make the text and
