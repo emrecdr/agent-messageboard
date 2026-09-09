@@ -352,6 +352,36 @@ pub mod exit {
     pub const CONFIG: u8 = 78;
 }
 
+/// Whether an invocation asked for JSON, read from the raw arguments.
+///
+/// **The parse-error path has no other way to know.** `--json` is a field on `Cli`, and on that
+/// path `Cli::try_parse` has already failed — there is no struct left to ask. Reading the raw
+/// arguments is not a shortcut around clap; it is what remains once clap has declined to produce
+/// an answer at all.
+///
+/// Matches a whole argument, and stops at a bare `--`, so a `--json` that is a *value* does not
+/// count — `amb inbox -- --json` searches for that literal string and is not a request for JSON.
+/// That is not airtight, and the residual is worth stating rather than implying: without the
+/// grammar clap just refused to apply, an argument spelled exactly `--json` before any `--` is
+/// indistinguishable from the flag. The failure is bounded and one-directional — at worst a person
+/// who typed that literal as its own argument gets a JSON error instead of prose, on an invocation
+/// that was already malformed. What shipped before was silence for every machine caller, on the
+/// commonest error the tool has.
+pub fn json_requested<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args {
+        match arg.as_ref() {
+            "--" => return false,
+            "--json" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 impl Error {
     /// A stable machine-readable slug, for `--json` output.
     ///
@@ -478,5 +508,41 @@ mod tests {
         let causes = err.causes();
         assert_eq!(causes.len(), 1, "one wrapped source, one cause");
         assert!(causes[0].contains("inner-detail"), "{causes:?}");
+    }
+}
+
+#[cfg(test)]
+mod json_requested_tests {
+    use super::json_requested;
+
+    /// A truth table rather than a needle list: every row carries its own expectation, so the
+    /// `false` rows cannot pass vacuously the way an absence-only assertion can (M27).
+    #[test]
+    fn only_a_whole_json_argument_before_any_separator_counts() {
+        let cases: &[(&[&str], bool, &str)] = &[
+            (&["inbox", "--json"], true, "the flag itself"),
+            (&["--json", "inbox"], true, "order does not matter"),
+            (&["inbox"], false, "absent"),
+            (&[], false, "no arguments at all"),
+            (
+                &["inbox", "--json-lines"],
+                false,
+                "a longer flag that merely starts the same",
+            ),
+            (&["inbox", "json"], false, "the word without the dashes"),
+            (
+                &["inbox", "--", "--json"],
+                false,
+                "after `--` it is a value, not a flag",
+            ),
+            (
+                &["inbox", "--json", "--", "x"],
+                true,
+                "before `--` it is still the flag",
+            ),
+        ];
+        for (args, want, why) in cases {
+            assert_eq!(json_requested(*args), *want, "{why}: {args:?}");
+        }
     }
 }

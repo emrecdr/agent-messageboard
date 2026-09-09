@@ -576,6 +576,13 @@ fn a_hook_invoked_with_arguments_this_build_cannot_parse_exits_zero_and_is_silen
         vec!["hook", "--unknown-flag"],
         // No mode at all: a required positional is missing.
         vec!["hook"],
+        // **`--json` on a hook entry, which became load-bearing when the parse-error path learned
+        // to answer in JSON.** That arm now writes to stdout, and stdout on `SessionStart` is fed
+        // straight into a session's context — so the hook arm has to keep winning ahead of it.
+        // `invoked_as_hook` reads argv[1], so these are the invocations that prove the ordering
+        // rather than the flag.
+        vec!["hook", "--json"],
+        vec!["hook", "turn", "--json", "--unknown-flag"],
     ] {
         let out = b.try_run("alice", &bad);
         assert_eq!(

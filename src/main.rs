@@ -631,6 +631,29 @@ fn main() -> ExitCode {
         // inside somebody else's session and mail delivery must never break one.
         Err(_) if invoked_as_hook() => return ExitCode::SUCCESS,
         Err(e) => {
+            // **A caller that asked for JSON gets JSON here too**, for the identical reason the
+            // runtime-error path below says so in its own comment. That path was right and this
+            // one was not, which left `--json` meaning nothing on the *commonest* error the tool
+            // has: every mistyped flag and missing option answered a machine caller with prose on
+            // stderr and an empty stdout. Exit 64 was already correct (D97); the surface was not.
+            //
+            // `json_requested` reads the raw arguments because `try_parse` has just failed and
+            // there is no `Cli` to ask — see its docstring for the bounded residual that carries.
+            let message = e.to_string();
+            let mut lines = message.lines().map(str::trim).filter(|l| !l.is_empty());
+            let head = lines.next().unwrap_or("invalid arguments");
+            if amb::error::json_requested(std::env::args()) {
+                print_json(&serde_json::json!({
+                    "error": {
+                        "kind": "usage",
+                        "message": head.strip_prefix("error: ").unwrap_or(head),
+                        "causes": lines.collect::<Vec<_>>(),
+                    },
+                    "exit_code": amb::error::exit::USAGE,
+                }));
+            }
+            // Always on stderr as well, exactly as below: the human at a terminal is a caller too,
+            // and clap's rendering carries the usage block that says what to type instead.
             let _ = e.print();
             return ExitCode::from(amb::error::exit::USAGE);
         }

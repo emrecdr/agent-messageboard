@@ -1717,3 +1717,58 @@ fn an_oversized_body_file_is_refused_without_being_read() {
         ],
     );
 }
+
+/// **`--json` is a promise about stdout, and it was kept only once parsing had succeeded.**
+///
+/// Mistyping a flag exits 64 either way — that half is right, and D97 is why it is amb's 64 rather
+/// than clap's 2. What a caller did not get was anything to *parse*: clap's prose went to stderr
+/// and stdout stayed empty, so a machine caller saw a silent failure on the commonest error there
+/// is. Thirteen lines below the arm responsible, the runtime-error path carries the comment
+/// arguing for exactly the opposite — "a caller that asked for JSON gets JSON here too, on stdout
+/// where its parser is already looking".
+#[test]
+fn a_usage_error_still_answers_in_json_when_json_was_asked_for() {
+    let b = Board::new();
+    let out = b.try_run("uuid-a", &["inbox", "--json", "--nosuchflag"]);
+
+    assert_eq!(out.status.code(), Some(64), "a usage error exits 64 (D97)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("--json left stdout unparseable ({e}): {stdout:?}"));
+
+    assert_eq!(v["exit_code"], 64, "the body must carry the same code: {v}");
+    assert_eq!(v["error"]["kind"], "usage", "got {v}");
+    assert!(
+        v["v"].is_number(),
+        "the contract version must be stamped like every other --json reply: {v}"
+    );
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("--nosuchflag")),
+        "the message must name what was actually wrong: {v}"
+    );
+}
+
+/// And without `--json`, stdout stays clean — the human path is untouched.
+///
+/// **The stderr row is what makes the stdout row evidence** (M27). An assertion that stdout is
+/// empty proves nothing on its own: a build that printed nothing at all, or never ran the command,
+/// would satisfy it too. Requiring the prose on stderr in the same test is what shows the error
+/// was actually produced and merely sent somewhere else.
+#[test]
+fn a_usage_error_without_json_leaves_stdout_empty() {
+    let b = Board::new();
+    let out = b.try_run("uuid-a", &["inbox", "--nosuchflag"]);
+
+    assert_eq!(out.status.code(), Some(64));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must stay clean for a caller that did not ask for JSON: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        !out.stderr.is_empty(),
+        "the prose has to exist somewhere, or the empty stdout above proves nothing"
+    );
+}
