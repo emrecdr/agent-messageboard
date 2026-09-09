@@ -213,6 +213,95 @@ impl Receipt {
     }
 }
 
+/// How far the layer could possibly reach, beside how far it did.
+///
+/// **`sessions` alone cannot tell a young layer from a narrow one, and D59 reads it as young.**
+/// The floor counts sessions that were *injected into*; a session is injected into only if its
+/// project has notes it can see — its own scope, a `#topic`, or `@@` (`visible_scopes`). On this
+/// machine that gate is severe: measured 2026-09-09 over the window opened 2026-08-29, **49
+/// sessions arrived, 13 were in a scope holding any note at all, and 6 were injected into**. The
+/// other 36 were sessions in projects the vault has never held a note for.
+///
+/// So `6 of 30` reads as "one fifth of the way" and is closer to "the floor needs more than twice
+/// the in-scope arrivals this machine produced in eleven days". That is D91's shape — a number
+/// whose denominator nobody can reach — and question 1 of this project's own ratio rule: one unit
+/// of `sessions` is *an injection happened*, while the floor was written imagining *a session
+/// began*.
+///
+/// Reported rather than acted on. It does not change the verdict, because changing what the
+/// verdict counts mid-window would rewrite the measurement D87 opened the window to take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reach {
+    /// Sessions that registered since the window opened.
+    pub arrived: usize,
+    /// Of those, the ones whose project could see at least one injectable note.
+    pub in_scope: usize,
+}
+
+/// Count [`Reach`] over the open window.
+///
+/// **Scope visibility mirrors `visible_scopes` and the mirroring is the risk**, so it is named:
+/// a session sees its own project's notes plus any `#topic` or `@@` note. If that rule ever gains
+/// a fourth scope and this query does not, `in_scope` under-reports and the layer looks narrower
+/// than it is — the failure this whole struct exists to point at, one level down.
+pub fn reach(conn: &Connection, since: f64) -> Result<Reach> {
+    // **Two queries and the intersection in Rust, rather than one join.** A join would put
+    // `agents.project` inside a statement that also names `notes`, and `notes.project` was
+    // renamed to `scope` — `no_sql_statement_still_names_the_column_the_note_tables_dropped`
+    // cannot tell which table an unqualified column belongs to, and it is right not to guess.
+    // Keeping the two apart also puts the `visible_scopes` mirroring in Rust, where it can be
+    // read beside the function it mirrors instead of being restated in SQL.
+    let kinds = crate::memory::query::injectable_sql();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT DISTINCT scope FROM notes WHERE status = ?1 AND kind IN ({kinds})"
+        ))
+        .map_err(sql("preparing the scopes query"))?;
+    let scopes: std::collections::HashSet<String> = stmt
+        .query_map(params![ACTIVE], |r| r.get::<_, String>(0))
+        .map_err(sql("reading the scopes with notes"))?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(sql("reading a scope"))?;
+    // A shared scope is visible from every project, so one note in one makes every arrival
+    // in-scope. Mirrors `visible_scopes`, which appends `#topic` and `@@` to the project itself.
+    let shared = scopes
+        .iter()
+        .any(|s| s.starts_with(crate::address::TOPIC_SIGIL) || s == crate::address::GLOBAL);
+
+    let mut stmt = conn
+        .prepare("SELECT project FROM agents WHERE first_seen >= ?1")
+        .map_err(sql("preparing the arrivals query"))?;
+    let arrivals: Vec<String> = stmt
+        .query_map(params![since], |r| r.get::<_, String>(0))
+        .map_err(sql("reading arrivals"))?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(sql("reading an arrival"))?;
+
+    Ok(Reach {
+        arrived: arrivals.len(),
+        in_scope: arrivals
+            .iter()
+            .filter(|p| shared || scopes.contains(*p))
+            .count(),
+    })
+}
+
+impl Reach {
+    /// The line printed beneath the arrival note, or `None` when it would say nothing.
+    ///
+    /// Silent when nothing has arrived — there is no window, or no session has registered — since
+    /// a reach of `0 of 0` is an absence rather than a finding, and D89's rule cuts both ways.
+    pub fn note(&self) -> Option<String> {
+        (self.arrived > 0).then(|| {
+            format!(
+                "of {} session(s) that arrived, {} were in a scope holding any note \u{2014} the \
+                 rest could not have been injected into whatever the corpus said",
+                self.arrived, self.in_scope
+            )
+        })
+    }
+}
+
 /// How many sessions and injections the injection verdict needs before it means anything (D59).
 pub const VERDICT_MIN_SESSIONS: usize = 30;
 pub const VERDICT_MIN_INJECTED: usize = 50;
@@ -349,6 +438,20 @@ pub struct Searches {
     /// undocumented flag while `concerning` — the documented `--file` path — returns foreign
     /// notes without touching it.
     pub crossed: usize,
+    /// Notes in a scope a *different* project could ever see — `#topic` or `@@` (D148).
+    ///
+    /// **The denominator [`crossed`] had no way to name, and without it a zero is a verdict on
+    /// nothing.** A scoped search sees `visible_scopes(project)` = its own project, any `#topic`,
+    /// and `@@`. So a search returns a foreign note only if a note was *written* to one of those
+    /// shared scopes. Measured 2026-09-09: 185 notes, **all** in two project scopes, none shared
+    /// — so `0 of 164` was zero by construction, and said nothing whatever about whether
+    /// cross-repo memory is worth having.
+    ///
+    /// This is the third time this number has been misread. `OPEN-QUESTIONS.md` Q10 records two
+    /// and D91 records the mechanism: a verdict computed from a surface nobody can reach is a
+    /// zero by construction. Publishing the population beside the count is what makes the next
+    /// reading possible rather than the next misreading.
+    pub shareable: usize,
     /// `(origin, ran, answered)`, one row per origin that actually searched.
     ///
     /// **Stored *and rendered*, because a source label nobody can see is the shape D91 records.**
@@ -506,8 +609,18 @@ impl Searches {
     pub fn crossed_note(&self) -> String {
         match (self.ran, self.crossed) {
             (0, _) => "  cross-repo: no search to observe yet".to_string(),
+            // **Zero with nothing shareable is not a result** (D148). Saying so is the whole
+            // difference between "the mechanism was tried and did not pay" and "the mechanism has
+            // never been given anything to carry", and those have opposite remedies.
+            (ran, 0) if self.shareable == 0 => format!(
+                "  cross-repo: 0 of {ran} search(es) returned a foreign note, and no note is in a \
+                 shared scope (`#topic` or `@@`) for one to have found \u{2014} zero by \
+                 construction, not a verdict"
+            ),
             (ran, 0) => format!(
-                "  cross-repo: 0 of {ran} search(es) returned a note from another repository"
+                "  cross-repo: 0 of {ran} search(es) returned a note from another repository, \
+                 against {} note(s) in a shared scope",
+                self.shareable
             ),
             (ran, c) => format!(
                 "  cross-repo: {c} of {ran} search(es) returned a note from another repository"
@@ -529,6 +642,16 @@ pub fn searches(conn: &Connection, since: Option<f64>) -> Result<Searches> {
         answered: one("SELECT count(*) FROM searches WHERE hits > 0 AND ts >= ?1")?,
         sessions: one("SELECT count(DISTINCT session) FROM searches WHERE ts >= ?1")?,
         crossed: one("SELECT count(*) FROM searches WHERE foreign_hits > 0 AND ts >= ?1")?,
+        // Over the whole vault, not the window: a note written last month is still available to
+        // be returned today, so windowing this would understate the opportunity.
+        shareable: conn
+            .query_row(
+                "SELECT count(*) FROM notes WHERE scope LIKE '#%' OR scope = '@@'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n as usize)
+            .map_err(sql("counting shareable-scope notes"))?,
         by_origin: {
             let mut stmt = conn
                 .prepare(
@@ -2014,6 +2137,45 @@ mod tests {
         // must not render as the zero that means "asked and missed".
         assert_ne!(none.crossed_note(), missed.crossed_note());
         assert_ne!(missed.crossed_note(), hit.crossed_note());
+
+        // **And a fourth zero, which had been rendering as the second** (D148). `missed` above
+        // has `shareable: 0` by `Default`, so it is really "asked, and there was nothing in a
+        // shared scope for a search to find" — zero by construction. Measured on the real board:
+        // 185 notes, all in two project scopes, none shared, against 164 searches. The number was
+        // read as a verdict on cross-repo memory three times (Q10 records two, D91 the mechanism)
+        // and it never was one.
+        let nothing_to_find = Searches {
+            shareable: 0,
+            ..missed.clone()
+        };
+        let something_to_find = Searches {
+            shareable: 12,
+            ..missed.clone()
+        };
+        assert!(
+            nothing_to_find
+                .crossed_note()
+                .contains("zero by construction"),
+            "{}",
+            nothing_to_find.crossed_note()
+        );
+        assert!(
+            something_to_find.crossed_note().contains("12 note(s)"),
+            "and a real zero names the population it failed against: {}",
+            something_to_find.crossed_note()
+        );
+        assert_ne!(
+            nothing_to_find.crossed_note(),
+            something_to_find.crossed_note(),
+            "a mechanism with nothing to carry must not read like one that carried nothing"
+        );
+        for s in [&nothing_to_find, &something_to_find] {
+            let line = s.crossed_note();
+            assert!(
+                !line.trim_start().contains("  "),
+                "a wrapped literal leaked its indentation: {line:?}"
+            );
+        }
     }
 
     /// **A force with nothing to report is left out, and only an absence can assert that.**
@@ -2137,6 +2299,137 @@ mod tests {
             );
         }
         assert!(moving.contains("3 of 30 session(s)"), "{moving}");
+    }
+
+    /// `reach` counts the arrivals the layer *could* have spoken to, against the board.
+    ///
+    /// **The renderer test below could not see this and passed anyway.** It builds `Reach` by
+    /// hand, so the query that decides `in_scope` was unguarded: relaxing the filter to accept
+    /// every arrival left the whole suite green. That is M17's shape — a test aimed at the right
+    /// rule, one layer above where the rule lives — and it is why this one drives the database.
+    ///
+    /// The shared-scope row is the one that is easy to get wrong. `visible_scopes` gives a
+    /// session its own project **plus** any `#topic` and `@@`, so a single note in a shared scope
+    /// makes every arrival in-scope, however many projects there are.
+    #[test]
+    fn reach_counts_arrivals_the_corpus_could_have_reached() {
+        let (_dir, conn) = board();
+        let note = |scope: &str, kind: &str| {
+            conn.execute(
+                "INSERT INTO notes (slug, kind, scope, vault_path, title, status, created,
+                                    mtime, indexed_at)
+                 VALUES (?1, ?2, ?3, ?1, 't', ?4, 1.0, 1.0, 1.0)",
+                params![format!("{scope}-{kind}"), kind, scope, ACTIVE],
+            )
+            .expect("insert note");
+        };
+        let arrival = |id: &str, project: &str, at: f64| {
+            conn.execute(
+                "INSERT INTO agents (id, name, project, cwd, pid, first_seen, last_seen)
+                 VALUES (?1, ?1, ?2, '/tmp', NULL, ?3, ?3)",
+                params![id, project, at],
+            )
+            .expect("insert agent");
+        };
+
+        // Three arrivals after the window, one before it.
+        arrival("a", "nest", 100.0);
+        arrival("b", "nest", 100.0);
+        arrival("c", "elsewhere", 100.0);
+        arrival("old", "nest", 1.0);
+
+        // Nothing in the corpus: everything arrived, nothing was reachable.
+        assert_eq!(
+            reach(&conn, 50.0).expect("reach"),
+            Reach {
+                arrived: 3,
+                in_scope: 0
+            },
+            "the window excludes the earlier arrival, and an empty corpus reaches nobody"
+        );
+
+        // A note in one project reaches that project's arrivals only.
+        note("nest", OBSERVATION);
+        assert_eq!(
+            reach(&conn, 50.0).expect("reach"),
+            Reach {
+                arrived: 3,
+                in_scope: 2
+            }
+        );
+
+        // A non-injectable kind is not something a session can be injected with, so it must not
+        // make an arrival count as reachable — the same partition `INJECTABLE` enforces (D86).
+        note("elsewhere", CAPTURE);
+        assert_eq!(
+            reach(&conn, 50.0).expect("reach"),
+            Reach {
+                arrived: 3,
+                in_scope: 2
+            },
+            "a capture is never injected, so it reaches nobody"
+        );
+
+        // One note in a shared scope is visible from every project at once.
+        note("#rust", DECISION);
+        assert_eq!(
+            reach(&conn, 50.0).expect("reach"),
+            Reach {
+                arrived: 3,
+                in_scope: 3
+            },
+            "a `#topic` note is in every session's visible scopes"
+        );
+    }
+
+    /// Reach says how many sessions the layer *could* have reached, beside how many it did.
+    ///
+    /// **`6 of 30` reads as "young" and the honest reading is "narrow"** (D148). Measured on the
+    /// real board: 49 sessions arrived over the window, 13 were in a scope holding any note, 6
+    /// were injected into. Without this line the other 36 are invisible, and D59's floor looks
+    /// one fifth met rather than calibrated against a population this machine does not produce.
+    ///
+    /// The double-space assertion is the sibling of `arrival_note`'s and is here for the same
+    /// reason: this sentence wraps in the source, and the first version of it shipped with a run
+    /// of eighteen spaces mid-sentence that every `contains` straddled (M24). It was caught by
+    /// reading real output, which is the third source of truth and the only one that sees it.
+    #[test]
+    fn reach_reports_the_sessions_the_layer_could_never_have_reached() {
+        // Silent where it would be noise: nothing arrived, so there is no reach to report and a
+        // `0 of 0` would read as a finding rather than an absence (D89 cuts both ways).
+        assert_eq!(
+            Reach {
+                arrived: 0,
+                in_scope: 0
+            }
+            .note(),
+            None
+        );
+
+        let line = Reach {
+            arrived: 49,
+            in_scope: 13,
+        }
+        .note()
+        .expect("something arrived, so there is something to say");
+        assert!(line.contains("49 session(s) that arrived"), "{line}");
+        assert!(line.contains("13 were in a scope"), "{line}");
+        assert!(
+            !line.contains("  "),
+            "a wrapped literal leaked its indentation: {line:?}"
+        );
+        crate::assert_rendered_shape("reach note", &line);
+
+        // The two numbers are distinguishable, so a reader cannot mistake one for the other —
+        // the failure the claims listing had when two unrelated counts both read 42.
+        let equal = Reach {
+            arrived: 5,
+            in_scope: 5,
+        }
+        .note()
+        .expect("arrived");
+        assert!(equal.contains("5 session(s) that arrived"), "{equal}");
+        assert!(equal.contains("5 were in a scope"), "{equal}");
     }
 
     /// Silent in both cases where it would be noise, because a caveat on every receipt is one

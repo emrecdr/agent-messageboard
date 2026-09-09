@@ -26,6 +26,11 @@ pub struct Status {
     pub phases: PhaseReceipts,
     /// How often recall was reached for over the same window, and what it returned (D89).
     pub searches: Searches,
+    /// How far the layer *could* have reached over the same window (D148).
+    ///
+    /// Beside `receipt.sessions`, which counts sessions that were injected into. The pair is the
+    /// point: one alone cannot tell a young layer from a narrow one, and D59 reads it as young.
+    pub reach: Reach,
     /// When the window this was counted over opened, if one is open (D87).
     ///
     /// **Carried here so `--json` names it too.** The human path printed `counting over …` while
@@ -213,6 +218,13 @@ pub fn render_status(
     // as progress by the time this qualified it (D95).
     if let Some(line) = r.arrival_note(st.window) {
         let _ = writeln!(out, "  {line}");
+        // **Beneath the arrival note, because it answers the question that note raises.** "6 of
+        // 30 have entered" invites "so it is early"; this says how many *could* have entered at
+        // all. Only printed alongside it, since once the floor is met the distinction stops
+        // deciding anything (D148).
+        if let Some(line) = st.reach.note() {
+            let _ = writeln!(out, "  {line}");
+        }
     }
     // D59's standing verdict, printed at every stage including "not yet" — a condition that only
     // becomes visible once it fires is one nobody can plan around (D54, D58).
@@ -373,6 +385,7 @@ pub fn status(conn: &Connection, since: Option<f64>) -> Result<Status> {
             None => PhaseReceipts::default(),
         },
         searches: searches(conn, since)?,
+        reach: reach(conn, window_start(conn, INJECTION_WINDOW)?.unwrap_or(0.0))?,
         window: window_start(conn, INJECTION_WINDOW)?,
     })
 }
@@ -947,6 +960,10 @@ mod tests {
             },
             phases: PhaseReceipts::default(),
             searches: Searches::default(),
+            reach: Reach {
+                arrived: 0,
+                in_scope: 0,
+            },
             window: None,
         }
     }
@@ -1636,6 +1653,10 @@ mod tests {
             receipt: Receipt::default(),
             phases: PhaseReceipts::default(),
             searches: Searches::default(),
+            reach: Reach {
+                arrived: 0,
+                in_scope: 0,
+            },
             window: None,
         }
     }

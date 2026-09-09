@@ -8485,3 +8485,89 @@ so would have been the silence this project keeps finding (D89, D130).
   can re-take it rather than re-derive it.
 - **Dropping `--live`.** It filters the selection and therefore `--json`, which is a genuinely
   different question from what the listing spells out. Two flags, two jobs.
+
+---
+
+## D148 · The memory receipt publishes its reach, and two of its zeros were zero by construction
+
+**Decided 2026-09-09.** `amb memory status` gains two readings and changes no behaviour:
+
+- **Reach** — `of 49 session(s) that arrived, 13 were in a scope holding any note` — printed
+  beneath the arrival note, so `6 of 30` can be read.
+- **The cross-repo line names its population.** With nothing in a shared scope it now says *zero
+  by construction, not a verdict*; with something there, it says how many.
+
+Nothing about *what is injected* changes, deliberately. See the last section.
+
+### What was measured
+
+On the real board, over the window opened 2026-08-29, read 2026-09-09:
+
+| reading | value |
+|---|---|
+| ratio | **0.08** against D59's floor of 0.10 |
+| sessions counted by the floor | **6** of 30 |
+| sessions that arrived in the window | **49** |
+| …of those, in a scope holding any note | **13** |
+| cross-repo | 0 of 164 searches |
+| notes in a shared (`#topic` / `@@`) scope | **0**, of 185 |
+| by force — rule / decision / advice | 0.04 · 0.10 · 0.12 |
+
+### The first zero: `6 of 30` was reporting a narrow layer as a young one
+
+D59's floor counts sessions that were **injected into**. A session is injected into only if its
+project can see a note — its own scope, a `#topic`, or `@@` (`visible_scopes`). Of 49 arrivals,
+**36 were in projects the vault has never held a note for**, and could not have been injected into
+whatever the corpus said.
+
+So `6 of 30` reads as "one fifth of the way" and means "the floor is calibrated against a
+population this machine produces at an eighth of the assumed rate". That is question 1 of this
+project's own ratio rule: one unit of `sessions` is *an injection happened*, while the floor was
+written imagining *a session began*. `arrival_note` already caught the resumed-session half of
+this (D95, M24); this is the other half, and neither is visible from the other.
+
+**The derived date, rather than an invented one.** At the observed 6 injected sessions in 11 days
+— 0.55/day — the floor of 30 is met around **2026-10-23**. If it has not been met by
+**2026-11-15**, the floor is not being approached slowly, the unit is wrong, and the condition
+should be restated against in-scope arrivals rather than the threshold lowered.
+
+### The second zero: cross-repo has never been given anything to carry
+
+`0 of 164` was read as a verdict on cross-repo memory. A scoped search returns a foreign note only
+if one was **written** to a shared scope, and **no note ever has been**: 185 notes, all in two
+project scopes. The number was zero by construction and said nothing about the feature.
+
+This is the **third** misreading of this number. `OPEN-QUESTIONS.md` Q10 records two; D91 records
+the mechanism — a verdict computed from a surface nobody can reach. The remedy is the same one D91
+reached: publish the population beside the count.
+
+**The condition that follows is about authorship, not retrieval.** If no note has been written to
+a `#topic` or `@@` scope by **2026-11-15**, the shared-scope feature is unused by the only people
+who could use it, and Q10 should be closed by retiring `#topic`/`@@` and `--across-repos` rather
+than by measuring them further. Q10's own table says a negative result is the valuable one.
+
+### The force ranking is unevidenced and weakly contradicted — and is not changed here
+
+`rule` outranks `decision` outranks `advice` under the injection cap, and citation runs the other
+way: 0.04, 0.10, 0.12. The ordering was never measured; this is the first evidence about it, and
+it points the other way.
+
+It is **not** changed, for a reason that is itself the decision: `order_and_cap` decides *what gets
+injected*, so changing it mid-window rewrites the numbers D87 opened the window to collect. Eleven
+days of data would become a mixture of two policies with nothing recording where the seam was.
+
+The counts are also small and not independent — 4/99, 4/41, 11/91, dominated by two sessions — so
+inverting the ranking would replace one unevidenced preference with its mirror. **Removing force
+from the ordering and keeping it as a label** is the recommended change, because removing an
+unevidenced tiebreak is not the same as asserting the opposite; it is to be done at the next
+window boundary, with `amb memory window --reopen`, so the seam is a recorded act.
+
+### What was rejected
+
+- **Changing the floor's unit now.** It would make the verdict incomparable with the eleven days
+  already collected, for a condition that is not close to firing either way.
+- **Lowering the threshold to something reachable.** That is fitting the standard to the result.
+  The honest move is to publish the reach and let the floor be judged against it.
+- **A Cargo feature to compile the layer out.** Proposed in the audit and cheap, but it answers a
+  question nobody has asked: `AMB_VAULT` already switches the layer off at runtime (D35), and a
+  build flag would add a second axis and a second CI matrix for no measured need.

@@ -96,6 +96,17 @@ and why the on-disk schema is deliberately not one of them.
 
 ### Changed
 
+- **`amb memory status` publishes its reach, and two of its zeros were zero by construction**
+  (D148). `6 of 30 session(s) have entered this window` read as "young" and meant "narrow": of 49
+  sessions that arrived over the window, 36 were in projects the vault has never held a note for
+  and could not have been injected into whatever the corpus said. And `cross-repo: 0 of 164` was
+  read as a verdict on cross-repo memory when **no note has ever been written to a shared scope**
+  — 185 notes, all in two project scopes — so a search had nothing foreign to find. The receipt
+  now prints the reach beside the floor and says *zero by construction, not a verdict* where that
+  is what the number is. No behaviour changes; the force ranking is left alone on purpose,
+  because changing what is injected mid-window would rewrite the measurement D87 opened it to
+  take.
+
 - **`tools/find_unread_fields.py` was counting 392 lines of `src/claims.rs` as test code.** It
   split production from tests on the first *substring* `#[cfg(test)]`, and line 471 of that file
   mentions the attribute inside a **doc comment** — 392 lines above the real `mod tests`. So any
