@@ -45,8 +45,8 @@ pub struct Injection {
 pub const PRIMER: &str = "\
 [amb memory] Notes recorded by past sessions. The vault is yours — plain markdown in $AMB_VAULT;
   amb only indexes it and shows it to you.
-  amb memory observe --title \"...\" --files a.rs,b.rs --learned \"...\"    record what you learned
-  amb memory recall \"query\"                                            search it yourself
+  amb memory observe --title \"...\" --files a.rs,b.rs --learned \"...\"  record what you learned
+  amb memory recall \"query\"                                           search it yourself
   If a note below changed what you did, record which: --cites <id>. If none did, record nothing
   — an accurate zero is more useful here than a generous one.
   --force decision (or rule) records a decision rather than a lesson; it outranks advice when

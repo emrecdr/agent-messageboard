@@ -150,3 +150,83 @@ pub(crate) fn assert_rendered_shape(label: &str, rendered: &str) {
         }
     }
 }
+
+/// Every command line in a banner starts its description at the same column.
+///
+/// **Per-renderer, never global, and that distinction is M33's.** [`assert_rendered_shape`] records
+/// why "no interior double space" cannot be a universal rule: measured over 274 lines of real
+/// output, a fifth carried runs of spaces and every one was a deliberately aligned column. This is
+/// the other half of that finding. Where a renderer *is* a two-column list, the alignment the rule
+/// was relaxed for has to actually be there, and nothing was checking that it was — so both
+/// shipped banners had drifted, `delivery::PRIMER` across four columns and `memory::PRIMER` across
+/// two.
+///
+/// A command line begins `  amb ` and carries a run of two or more spaces before its description.
+/// A continuation line is indented further and is skipped; so is prose that merely opens with the
+/// word, which has no such run. Columns are counted in **characters**: `·` occurs in both banners
+/// and is three bytes, so a byte offset would report a column no reader sees.
+#[cfg(test)]
+pub(crate) fn assert_aligned_command_column(label: &str, rendered: &str) {
+    /// Where the description starts, or `None` for a line that is not a two-column entry.
+    fn description_column(line: &str) -> Option<usize> {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = "  amb ".chars().count();
+        while i + 1 < chars.len() {
+            if chars[i] == ' ' && chars[i + 1] == ' ' {
+                let mut j = i;
+                while j < chars.len() && chars[j] == ' ' {
+                    j += 1;
+                }
+                return (j < chars.len()).then_some(j);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    let found: Vec<(usize, &str)> = rendered
+        .lines()
+        .filter(|l| l.starts_with("  amb "))
+        .filter_map(|l| description_column(l).map(|c| (c, l)))
+        .collect();
+
+    // An empty banner would pass vacuously, which is the premise an absence-only assertion leaves
+    // unproven (M27). Requiring at least one entry is what makes the rest of this evidence.
+    assert!(
+        !found.is_empty(),
+        "{label}: no two-column command line found at all, so the alignment rule proved nothing"
+    );
+
+    let columns: std::collections::BTreeSet<usize> = found.iter().map(|(c, _)| *c).collect();
+    assert!(
+        columns.len() == 1,
+        "{label}: descriptions start at columns {columns:?} rather than one.\n{}",
+        found
+            .iter()
+            .map(|(c, l)| format!("  col {c:>3}  {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every banner that renders a two-column command list.
+    ///
+    /// **A banner added without being listed here stays silent.** That is the same residual
+    /// `delivery::UNTRUSTED` names in its own comment, and it is the price of an enumeration over
+    /// a global rule — which M33 measured and rejected. Two entries is the whole set today;
+    /// `rg '^  amb ' src/` is how to check that claim in one command.
+    const COMMAND_PRIMERS: &[(&str, &str)] = &[
+        ("delivery::PRIMER", crate::delivery::PRIMER),
+        ("memory::PRIMER", crate::memory::PRIMER),
+    ];
+
+    /// The banner every session is handed is a two-column table, so its columns must line up.
+    #[test]
+    fn every_command_primer_puts_its_descriptions_in_one_column() {
+        for (label, text) in COMMAND_PRIMERS {
+            crate::assert_aligned_command_column(label, text);
+        }
+    }
+}

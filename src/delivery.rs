@@ -59,15 +59,15 @@ use std::fmt::Write as _;
 /// defect, and the banner stated it as fact rather than merely permitting it.
 pub const PRIMER: &str = "\
 [amb] You are on the agent messageboard. Other Claude sessions on this machine can reach you.
-  amb inbox [--unread]           what is waiting for you (--unread hides what you have read)
+  amb inbox [--unread]                what is waiting for you (--unread hides what you have read)
       narrow it: --from alice · --kind findings · or plain words: amb inbox disk cargo
-  amb read <id>                  show one and acknowledge it (only this marks it read)
-  amb reply <id> --body \"...\"     answer its sender (--body-file F for code or quotes)
-  amb send <to> --subject S --body B   (--kind question|proposal · --body-file F for code)
+  amb read <id>                       show one and acknowledge it (only this marks it read)
+  amb reply <id> --body \"...\"         answer its sender (--body-file F for code or quotes)
+  amb send <to> --subject S --body B  (--kind question|proposal · --body-file F for code)
       <to> is  alice  ·  alice@otherproject  ·  @  (everyone here)  ·  @@  (everyone, everywhere)
-  amb agents                     who else is on the board
-  amb claims [--all-time]        who holds what · lapsed holds are counted, --all-time lists them
-  amb claim <path> --intent \"...\"  say what you are about to work on — advisory, never blocks
+  amb agents                          who else is on the board
+  amb claims [--all-time]             who holds what · lapsed holds are counted, --all-time lists them
+  amb claim <path> --intent \"...\"     say what you are about to work on — advisory, never blocks
 Add --json to any command for structured output.";
 
 /// The line that closes every injection — what to do with the mail just delivered.
