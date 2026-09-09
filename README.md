@@ -43,7 +43,7 @@ amb send @ --subject "heads up" --body "starting on the capture path"
 amb claim src/capture/ --intent "two-tier capture"   # advisory; never blocks
 ```
 
-**Status: built and working.** 755 tests (757 on Linux), including multi-process concurrency and hook-safety
+**Status: built and working.** 772 tests (774 on Linux), including multi-process concurrency and hook-safety
 suites. `cargo test` runs them in about a second.
 
 ---
@@ -97,14 +97,31 @@ purpose.
 
 ## Install
 
-Requires Rust **1.98.0** (pinned in `rust-toolchain.toml`; `rustup` will fetch it automatically).
-SQLite is compiled in — there is no system dependency.
+A released build is attested, so you can check who built it before you run it — which matters
+more here than for most tools, because `amb install` registers hooks that then execute this binary
+in *every* agent session on the machine, with every error swallowed (D9). A substituted binary
+would run everywhere and report nothing.
+
+```bash
+curl -LsSf https://github.com/emrecdr/agent-messageboard/releases/latest/download/amb-installer.sh | sh
+gh attestation verify "$(command -v amb)" --repo emrecdr/agent-messageboard   # optional, and cheap
+amb --version                        # amb 0.2.2 (abf7bb0 2026-09-08, schema 17, sqlite 3.53.2)
+```
+
+**Building from source instead?** Use `./tools/install.sh`, never `cargo install`. SQLite is
+compiled in, so there is no system dependency; Rust **1.98.0** is pinned in `rust-toolchain.toml`
+and `rustup` fetches it automatically.
 
 ```bash
 git clone https://github.com/emrecdr/agent-messageboard.git && cd agent-messageboard
-cargo install --path . --locked      # builds release, installs `amb` onto your PATH
-amb --version                        # amb 0.2.0 (16d672b 2026-09-01, schema 17, sqlite 3.53.2)
+./tools/install.sh                   # builds, then updates EVERY copy a hook invokes, then runs `amb doctor`
 ```
+
+> **Why not `cargo install --path .`?** It writes `~/.cargo/bin/amb`, which is what `PATH`
+> resolves — but the hooks in `~/.claude/settings.json` invoke an absolute path that it never
+> touches. So after a schema change your manual commands work perfectly while every hook on the
+> machine fails silently. That has happened four times (D73, D94); `tools/install.sh` updates both
+> and `amb doctor` reports the mismatch.
 
 Then wire up delivery, **once per machine**:
 
@@ -321,8 +338,14 @@ until you point `AMB_VAULT` at a directory, and its hooks are not installed unle
 
 ```bash
 export AMB_VAULT=~/vault          # somewhere you would happily open Obsidian
-amb install --mode turn --memory  # adds two hook entries of its own
+amb install --mode turn --memory  # adds three hook entries of its own
 ```
+
+Once installed they stay installed: a later `amb install` for an unrelated mode change preserves
+them and says nothing about them. `amb install --no-memory` is what removes them, and it says so.
+The flag used to describe the *complete* desired hook state, so omitting it silently took all
+three back out — and D59 then spent weeks accumulating withdrawal evidence about a layer that was
+switched off (D69).
 
 **The vault is yours; `board.db` only indexes it.** One markdown file per note, plain frontmatter,
 no database lock-in — and `rm ~/.agent-messageboard/board.db` loses nothing:
@@ -667,10 +690,10 @@ between commits, and scripts that scrape it get what they asked for.
 | `amb sent` | What happened to the mail **you** sent: handed over by a hook, fetched by the recipient, or never delivered at all. Direct mail gets a rate; a broadcast gets reach and no rate, because `@project` is a place rather than a subscriber list (D139) |
 | `amb claim <path> [--intent I] [--ttl T]` | Advisory claim; reports conflicts, never blocks |
 | `amb release <path>` | Drop a claim you hold |
-| `amb claims [--all] [--live] [--raw] [--limit N] [--project P]` | Who holds what. **`--all` surveys every project** — the default answers only for this one. Lists the newest 50 and says how many it kept back; **`--live` is usually what you want** — on a real board 526 of 528 rows had lapsed (D137) |
+| `amb claims [--all] [--live] [--all-time] [--raw] [--limit N] [--project P]` | Who holds what. **`--all` surveys every project** — the default answers only for this one. The listing spells out live holds and reports lapsed ones as a count; `--all-time` spells those out too, `--live` filters them from the selection and so from `--json` (D13, D147) |
 | `amb watch [--timeout S] [--poll MS]` | Block until mail arrives. `--poll` is floored at 50 ms — zero was a busy loop (D97) |
 | `amb snapshot <path> [--all]` | Write the board to a markdown file for a reader that cannot open it. **Marks nothing read**, and refuses a path inside a repository (D11, D61) |
-| `amb install [--vendor V] [--mode M] [--memory] [--dry-run]` | Wire delivery into the host CLI's settings file. `--vendor claude-code` (default) or `gemini-cli` (D111) |
+| `amb install [--vendor V] [--mode M] [--memory\|--no-memory] [--dry-run]` | Wire delivery into the host CLI's settings file. `--vendor claude-code` (default) or `gemini-cli` (D111). Omitting the memory flags preserves whatever is installed (D69) |
 | `amb uninstall [--dry-run]` | Remove them, leaving other tools' hooks intact |
 | `amb memory observe --title T --files F --learned L` | Record what this session learned (needs `AMB_VAULT`). `--cites`, `--supersedes`, `--force`, `--same-as`, `--project` optional |
 | `amb memory recall [query] [--file P] [--across-repos] [--project P] [--all-projects] [--limit N] [--origin O]` | Search **titles and note bodies** (D88), or ask what is known about one path. Every kind but `candidate`, which reaches you through `promote` instead |
@@ -918,7 +941,7 @@ has no global default: `cargo` resolves only inside a directory containing `rust
 ```bash
 cargo build                      # debug
 cargo build --release            # bundled SQLite; ~15s cold
-cargo test                       # all 755 tests (757 on Linux)
+cargo test                       # all 772 tests (774 on Linux)
 cargo clippy --all-targets       # lint policy lives in Cargo.toml, not a CI flag
 cargo fmt                        # `cargo fmt --check` is what the gate below runs
 ./tools/verify.sh                # every gate check in one command — ~30s after a change
@@ -1065,7 +1088,7 @@ each repo and is independent of this project. See [`docs/BRIEF.md`](docs/BRIEF.m
 
 | Read | For |
 |---|---|
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | **The specification.** D1–D143, each recording what was rejected and why |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | **The specification.** D1–D147, each recording what was rejected and why |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | Schema, CLI surface, addressing model — **the bus and claims half**; memory is `MEMORY-DESIGN.md` |
 | [`docs/MEASUREMENTS.md`](docs/MEASUREMENTS.md) | The numbers the decisions rest on, and how to re-run them |
 | [`docs/RESEARCH.md`](docs/RESEARCH.md) | Prior art, patterns, and sources |

@@ -218,9 +218,19 @@ enum Command {
         /// observed. The board actually held 173 rows across 14 holders at that moment.
         #[arg(long)]
         all: bool,
-        /// Hide claims that have already lapsed.
+        /// Hide claims that have already lapsed. Filters the *selection*, so `--json` too.
         #[arg(long)]
         live: bool,
+        /// Spell out the lapsed rows instead of collapsing them into a count.
+        ///
+        /// **A display flag, not a filter** (D147). The default still *selects* every row —
+        /// `--json` is byte-identical, and `--live` still means what it meant — but the human
+        /// listing spells out the live holds and reports the lapsed ones as one line. Measured on
+        /// the real board: 25 rows, of which 3 were live. A lapse still degrades into a lead
+        /// (D13, R1); the lead is one flag away and its existence is announced rather than
+        /// inferred.
+        #[arg(long)]
+        all_time: bool,
         /// One row per claim instead of one line per holder-and-directory.
         #[arg(long)]
         raw: bool,
@@ -266,11 +276,18 @@ enum Command {
         dry_run: bool,
         /// Also install the memory hooks, as their own entry with their own timeout.
         ///
-        /// Off by default: this is an experiment, and `PreToolUse` fires on every file tool
-        /// call. The flag describes the *complete* desired hook state, so a later `amb install`
-        /// without it takes the memory hooks back out.
+        /// Off by default: this is an experiment, and `PreToolUse` fires on every file tool call.
+        /// **Omitting it preserves whatever is already installed** — use `--no-memory` to remove
+        /// them. It described the complete desired hook state until D69's failure, where a plain
+        /// `amb install` for an unrelated mode change silently removed all three entries and weeks
+        /// of evidence accumulated from a feature that was switched off.
         #[arg(long)]
         memory: bool,
+        /// Remove the memory hooks, leaving the delivery hooks installed.
+        ///
+        /// The explicit spelling of what omitting `--memory` used to do by accident.
+        #[arg(long, conflicts_with = "memory")]
+        no_memory: bool,
     },
     /// Remove the delivery hooks, leaving other tools' hooks untouched.
     Uninstall {
@@ -564,7 +581,40 @@ fn invoked_as_hook() -> bool {
     std::env::args_os().nth(1).is_some_and(|a| a == "hook")
 }
 
+/// Die quietly when the reader of our stdout goes away, the way every other unix CLI does.
+///
+/// Rust's runtime sets `SIGPIPE` to `SIG_IGN` before `main`, so a closed pipe surfaces as an
+/// `EPIPE` from `println!`, which panics: `amb inbox | head -1` exited **101** and printed a Rust
+/// backtrace notice into the tool result of whichever agent ran it. Reproduced against a copy of
+/// the real board — it needs output larger than the 64 KiB pipe buffer, which is why a small
+/// fixture never showed it.
+///
+/// **Not applied to a hook invocation, and that exemption is the whole subtlety.** Restoring the
+/// default disposition makes the process die *by signal 13* rather than exit; for an ordinary
+/// command that is correct, but D9 requires that a hook always exits 0 whatever happens, and a
+/// process killed by a signal has no exit code at all. [`invoked_as_hook`] answers this from raw
+/// argv, before any parsing, so the decision is made on the same evidence D97 uses.
+///
+/// `hook_safety` pins both halves: the exemption is proven by a test, not assumed.
+#[cfg(unix)]
+fn restore_default_sigpipe() {
+    if invoked_as_hook() {
+        return;
+    }
+    // SAFETY: `signal(2)` with `SIG_DFL` on `SIGPIPE` restores the disposition the process was
+    // born with. It touches no memory this program owns, is async-signal-safe, and is the
+    // documented way for a CLI to opt out of Rust's `SIG_IGN`. Called once, before any thread
+    // exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_default_sigpipe() {}
+
 fn main() -> ExitCode {
+    restore_default_sigpipe();
     // **`try_parse`, not `parse`, and the reason is D9 rather than tidiness** (D97). `parse`
     // terminates the process itself on a bad argument, so neither branch below can run.
     let cli = match Cli::try_parse() {
@@ -627,7 +677,8 @@ fn main() -> ExitCode {
 /// half of the pair likelier to be typed under time pressure was the half that helped less.
 /// Which ids exist is [`amb::vendors::known_ids`]'s to answer, not this file's (D78).
 fn resolve_vendor(id: &str) -> Result<&'static amb::vendors::Vendor, Error> {
-    amb::vendors::by_id(id).ok_or_else(|| Error::BadAddress {
+    amb::vendors::by_id(id).ok_or_else(|| Error::BadArgument {
+        flag: "--vendor",
         input: id.to_string(),
         reason: format!("unknown vendor; known: {}", amb::vendors::known_ids()),
     })
@@ -643,9 +694,18 @@ fn run(cli: Cli) -> Result<(), Error> {
             ref vendor,
             dry_run,
             memory,
+            no_memory,
         } => {
+            let memory = match (memory, no_memory) {
+                (true, _) => hooks::MemoryPlan::Add,
+                (_, true) => hooks::MemoryPlan::Remove,
+                // `conflicts_with` makes the both-flags case unreachable, so the default arm is
+                // the ordinary one: neither flag preserves what is there (D69).
+                _ => hooks::MemoryPlan::Keep,
+            };
             let v = resolve_vendor(vendor)?;
-            let mode = hooks::Mode::parse(mode).ok_or_else(|| Error::BadAddress {
+            let mode = hooks::Mode::parse(mode).ok_or_else(|| Error::BadArgument {
+                flag: "--mode",
                 input: mode.clone(),
                 reason: "expected session, turn or monitor".into(),
             })?;
@@ -783,7 +843,7 @@ fn run(cli: Cli) -> Result<(), Error> {
             let limits = delivery::Limits::list_of(limit);
             let view = delivery::listing(&msgs, limits.messages);
             if cli.json {
-                let items: Vec<_> = view.shown.iter().map(messages::Message::to_json).collect();
+                let items: Vec<_> = view.shown.iter().map(|m| m.to_json()).collect();
                 print_json(&serde_json::json!({
                     "agent": me.name,
                     // **`count` is what this object carries and `total` is what exists** — the
@@ -893,16 +953,9 @@ fn run(cli: Cli) -> Result<(), Error> {
                     "reclaimed_from": registration.reclaimed_from,
                 }));
             } else {
-                if let Some(displaced) = &registration.reclaimed_from {
-                    println!(
-                        "reclaimed {shown} from a session that has ended — it is now {displaced}"
-                    );
-                }
                 println!(
-                    "registered {} [{}] in {}",
-                    shown,
-                    identity::short_ref(&me.id),
-                    me.project
+                    "{}",
+                    identity::render_registered(&registration, &shown, &me.id, &me.project)
                 );
             }
         }
@@ -933,19 +986,7 @@ fn run(cli: Cli) -> Result<(), Error> {
                     "conflicts": taken.conflicts.iter().map(|c| c.to_json(at)).collect::<Vec<_>>(),
                 }));
             } else {
-                let verb = if taken.renewed { "extended" } else { "claimed" };
-                println!(
-                    "{verb} {} ({})",
-                    taken.path,
-                    amb::duration::humanise(taken.expires_at - at)
-                );
-                // Announced, never blocked. The agent decides what to do about it (D14).
-                for line in claims::summarise(&taken.conflicts, at) {
-                    println!("  ! also claimed by {line}");
-                }
-                if !taken.conflicts.is_empty() {
-                    println!("  claims are advisory — message the holder before continuing");
-                }
+                println!("{}", claims::render_taken(&taken, at));
             }
         }
 
@@ -962,6 +1003,7 @@ fn run(cli: Cli) -> Result<(), Error> {
             ref project,
             all,
             live,
+            all_time,
             raw,
             limit,
         } => {
@@ -976,6 +1018,11 @@ fn run(cli: Cli) -> Result<(), Error> {
             } else {
                 Some(project.as_deref().unwrap_or(&me.project))
             };
+            // **Live by default, and `--all-time` is what widens it** (D147). Measured on the
+            // real board the day this changed: 25 rows, of which 3 were live — 88% of the default
+            // page described holds that had already ended. `claims.rs`'s own docstring had said
+            // `--live` "is usually what you want" since before the cap existed, which is a
+            // default arguing against itself.
             let all_rows = claims::list(&conn, scope, live)?;
             let at = db::now()?;
             // **One cap, applied before any branch, so all three describe the same set** — the
@@ -998,25 +1045,44 @@ fn run(cli: Cli) -> Result<(), Error> {
             } else if rows.is_empty() {
                 println!("no claims");
             } else if raw {
-                for c in rows {
-                    println!(
-                        "{} · {} · {} · {}",
-                        c.path,
-                        c.holder(),
-                        c.source,
-                        amb::duration::humanise(c.remaining(at))
-                    );
-                }
+                println!("{}", claims::render_raw(rows, at));
             } else {
+                // **The lapsed rows are collapsed here and nowhere else** (D147). Selection is
+                // untouched — `--json` above still carries every row it always did, so text and
+                // JSON cannot disagree about what exists (D33, D137). What changes is that a
+                // reader asking "who holds what" stops paying for 22 leads to find 3 holds.
+                let (spelled, lapsed): (Vec<claims::Claim>, Vec<claims::Claim>) = if all_time {
+                    (rows.to_vec(), Vec::new())
+                } else {
+                    rows.iter().cloned().partition(|c| c.is_live(at))
+                };
                 // Grouped when surveying the machine, flat when it is one project — the heading
                 // is what stops six different `README.md` files reading as one collision.
                 let lines = if all {
-                    claims::summarise_by_project(rows, at)
+                    claims::summarise_by_project(&spelled, at)
                 } else {
-                    claims::summarise(rows, at)
+                    claims::summarise(&spelled, at)
                 };
                 for line in lines {
                     println!("{line}");
+                }
+                // **Collapsing that does not announce itself is a silence** (D89, D130). The
+                // count is what keeps a lapse a *lead* rather than a disappearance, and it names
+                // the way back to the detail.
+                if !lapsed.is_empty() {
+                    // **Names its denominator, because the line below names a different one.**
+                    // Eyeballed against the real board: this printed `+ 42 lapsed` directly above
+                    // `…42 older claim(s) not shown`, two unrelated counts that happened to
+                    // coincide — one describing the rows that were listed and collapsed, the
+                    // other the rows the cap never reached. Neither number was wrong and the pair
+                    // was unreadable, which is the composition defect only real output shows
+                    // (M24, M29). Saying "of the N listed" makes the two describe visibly
+                    // different sets, which is question 1 of this project's own ratio rule.
+                    println!(
+                        "  + {} of the {} listed have lapsed — `--all-time` spells them out",
+                        lapsed.len(),
+                        rows.len()
+                    );
                 }
             }
             // **Outside the three *text* branches, so no rendering of claims can truncate
@@ -1078,17 +1144,7 @@ fn run(cli: Cli) -> Result<(), Error> {
             identity::touch(&conn, &me, None)?;
             // `inbox` is a plain SELECT. Nothing below marks anything delivered or read.
             let msgs = messages::inbox(&conn, &me, !all)?;
-            let names: Vec<String> = identity::list(&conn, None)?
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{} [{}] · {}",
-                        r.name,
-                        identity::short_ref(&r.id),
-                        r.project
-                    )
-                })
-                .collect();
+            let names = identity::render_snapshot_rows(&identity::list(&conn, None)?);
             let text = delivery::snapshot(&msgs, &names, &me.name, db::now()?, !all);
             let home = std::env::var("HOME").ok();
             delivery::write_snapshot(std::path::Path::new(path), &text, home.as_deref())?;
@@ -1177,35 +1233,7 @@ fn run(cli: Cli) -> Result<(), Error> {
                     "collisions": clash_json,
                 }));
             } else {
-                if rows.is_empty() {
-                    println!("no agents registered");
-                } else {
-                    for r in &rows {
-                        let state = if r.appears_alive(at) { "alive" } else { "gone" };
-                        println!(
-                            "{} [{}] · {} · {}",
-                            r.name,
-                            identity::short_ref(&r.id),
-                            r.project,
-                            state
-                        );
-                    }
-                }
-                for c in &clashes {
-                    println!(
-                        "\n! {} repositories both call themselves {:?}:",
-                        c.roots.len(),
-                        c.project
-                    );
-                    for root in &c.roots {
-                        println!("    {root}");
-                    }
-                    println!(
-                        "  They share a `@{}` broadcast address and a vault namespace. Set \
-                         AMB_PROJECT in one repository's .claude/settings.json to separate them.",
-                        c.project
-                    );
-                }
+                println!("{}", identity::render_roster(&rows, &clashes, at));
             }
         }
     }
@@ -1241,6 +1269,30 @@ fn report_plan(
     }
     print!("{}", hooks::render_applied(done, path, dry_run, label));
     Ok(())
+}
+
+/// Write one line to stdout on the hook path, discarding a write failure rather than panicking.
+///
+/// **`println!` panics on *any* stdout error, and D9 says a hook always exits 0.** Measured
+/// before this existed: a `Stop` hook with an envelope larger than the pipe buffer, its reader
+/// gone, exited **101** with a Rust backtrace notice on stderr — inside somebody else's session.
+/// The two conditions are ordinary rather than exotic: a host that stops reading, or a caller
+/// that closes the pipe early.
+///
+/// [`restore_default_sigpipe`] cannot help here, and that is why this is a second mechanism
+/// rather than the same one. Restoring the default disposition kills the process with signal 13,
+/// which has no exit code at all — trading a violation of D9 for a worse one. So a hook keeps
+/// Rust's `SIG_IGN`, sees the `EPIPE` as an ordinary write error, and drops it.
+///
+/// The ordinary command path deliberately keeps `println!`: there a failed write *should* be
+/// loud, and the common case is already quiet because the signal default is restored.
+fn emit_hook_output(line: impl std::fmt::Display) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    // Explicit, because a `LineWriter` flushed by the exit handler would swallow the error in a
+    // place this function cannot reason about.
+    let _ = out.flush();
 }
 
 /// The hook entry point. Returns success in every circumstance, including failure.
@@ -1308,7 +1360,7 @@ fn hook_main(mode: &str) -> ExitCode {
         let notice =
             delivery::stale_binary_notice(path, &exe, amb::version::banner(), found, expected);
         let (event, _) = hooks::event_and_vendor(&input);
-        println!("{}", delivery::envelope(event, &notice));
+        emit_hook_output(delivery::envelope(event, &notice));
     }
     if let Err(e) = result
         && std::env::var("AMB_HOOK_DEBUG").is_ok()
@@ -1379,7 +1431,7 @@ fn hook_memory(input: &serde_json::Value) -> Result<(), Error> {
         text.push_str("\n\n");
         text.push_str(&notice);
     }
-    println!("{}", delivery::envelope(event, &text));
+    emit_hook_output(delivery::envelope(event, &text));
     Ok(())
 }
 
@@ -1567,7 +1619,7 @@ fn emit(
     // that was selected (D33, D44). Without this the Stop sweep re-injects an identical warning
     // at every turn boundary until a four-hour lease runs out, for a session that has ended.
     claims::record_notices(conn, me, &rendered.conflicts_shown)?;
-    println!("{}", delivery::envelope(event, &rendered.text));
+    emit_hook_output(delivery::envelope(event, &rendered.text));
     Ok(())
 }
 
@@ -1671,10 +1723,32 @@ fn read_body(body: Option<&str>, body_file: Option<&str>) -> Result<String, Erro
             })?;
             Ok(s)
         }
-        (None, Some(path)) => std::fs::read_to_string(path).map_err(|source| Error::Io {
-            context: format!("reading the body from {path}"),
-            source,
-        }),
+        (None, Some(path)) => {
+            // Refuse a file that cannot possibly hold a legal body *before* allocating it. A
+            // character is at most four bytes in UTF-8, so anything past `4 × MAX_BODY` bytes is
+            // over the cap whatever it contains — the only refusal a byte count can soundly
+            // support, and enough to stop a mistyped path at a multi-gigabyte file from being
+            // read into memory to be rejected. Everything smaller is read and counted exactly by
+            // `messages::send`, unchanged.
+            //
+            // `metadata` rather than `File::metadata` after opening: one syscall, and a path that
+            // will not stat is a path that will not read, so the error is the same either way.
+            let io = |source| Error::Io {
+                context: format!("reading the body from {path}"),
+                source,
+            };
+            let max_bytes = 4 * messages::MAX_BODY as u64;
+            let bytes = std::fs::metadata(path).map_err(io)?.len();
+            if bytes > max_bytes {
+                return Err(Error::BodyFileTooLarge {
+                    path: path.to_string(),
+                    bytes,
+                    max: messages::MAX_BODY,
+                    max_bytes,
+                });
+            }
+            std::fs::read_to_string(path).map_err(io)
+        }
         (None, None) => Err(Error::MissingBody),
     }
 }
@@ -1814,7 +1888,22 @@ fn run_memory(
                 let items: Vec<_> = notes.iter().map(|n| n.to_json(at)).collect();
                 print_json(&serde_json::json!({ "count": items.len(), "notes": items }));
             } else {
-                print!("{}", memory::render_recall(&notes, at));
+                // Only computed on a miss, and only when a scope was applied: it is a second
+                // query, and the reader has already stopped. `file` lookups deliberately ignore
+                // `--project` (they ask "who touched this, in any repo"), so they are already
+                // unscoped and there is nowhere else to look.
+                let elsewhere = match (notes.is_empty(), file.is_none() && !*all_projects) {
+                    (true, true) => {
+                        let scope = project.as_deref().unwrap_or(&me.project);
+                        let wider = memory::search(conn, query.as_deref(), None, *limit as usize)?;
+                        memory::Elsewhere::Beyond {
+                            project: scope.to_string(),
+                            matching: wider.len(),
+                        }
+                    }
+                    _ => memory::Elsewhere::Everywhere,
+                };
+                print!("{}", memory::render_recall(&notes, at, &elsewhere));
             }
         }
 
@@ -1825,8 +1914,9 @@ fn run_memory(
             files,
         } => {
             if !memory::promotion_enabled() {
-                return Err(Error::BadAddress {
-                    input: "AMB_MEMORY_PROMOTION".into(),
+                return Err(Error::BadArgument {
+                    flag: "AMB_MEMORY_PROMOTION",
+                    input: "unset".into(),
                     reason: "the promotion pipeline is switched off".into(),
                 });
             }
@@ -2032,8 +2122,9 @@ fn run_memory(
             let path = transcript
                 .clone()
                 .or_else(|| std::env::var("CLAUDE_CODE_TRANSCRIPT_PATH").ok())
-                .ok_or_else(|| Error::BadAddress {
-                    input: "--transcript".into(),
+                .ok_or_else(|| Error::BadArgument {
+                    flag: "--transcript",
+                    input: "unset".into(),
                     reason: "no transcript path given and CLAUDE_CODE_TRANSCRIPT_PATH is unset"
                         .into(),
                 })?;

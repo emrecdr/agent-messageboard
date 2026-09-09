@@ -828,3 +828,75 @@ fn the_claims_listing_is_bounded_in_every_form_the_binary_prints() {
         "nothing was hidden, so nothing may claim it was: {under}"
     );
 }
+
+/// The human listing collapses lapsed rows into a count; `--json` still carries every one.
+///
+/// **The whole design is in that second clause** (D147). Measured on the real board the day this
+/// changed: 25 rows, of which 3 were live — a reader asking "who holds what" paid for 22 leads to
+/// find 3 holds, on a command the primer names. Filtering the *selection* would have fixed that
+/// and broken something worse: `--json` would then describe a different set from the text, which
+/// is D33's failure and the one D137 put a single `listing` in place to prevent. So the selection
+/// is untouched and only the rendering changes.
+///
+/// `a_lapsed_claim_stays_visible_as_a_lead` is the other half of this pair and asserts through
+/// `--json`; it passing unchanged is what proves the selection really did not move.
+#[test]
+fn the_listing_collapses_lapsed_rows_while_json_still_carries_them() {
+    let b = Board::new();
+    b.run("uuid-alice", &["register", "--name", "alice"]);
+    b.run(
+        "uuid-alice",
+        &["claim", "src/live.rs", "--intent", "working here"],
+    );
+    b.run(
+        "uuid-alice",
+        &["claim", "src/gone.rs", "--intent", "finished"],
+    );
+    b.run(
+        "uuid-alice",
+        &["claim", "src/also-gone.rs", "--intent", "finished"],
+    );
+    expire(&b, "src/gone.rs");
+    expire(&b, "src/also-gone.rs");
+
+    let text = b.run("uuid-alice", &["claims"]);
+    assert!(
+        text.contains("src/live.rs"),
+        "the live hold is spelled out: {text}"
+    );
+    assert!(
+        !text.contains("src/gone.rs"),
+        "a lapsed row is not spelled out by default: {text}"
+    );
+    // **Collapsed, not hidden.** The count is what keeps a lapse a lead rather than a
+    // disappearance, and it names the way back (D13, D89).
+    assert!(
+        text.contains("+ 2 of the 3 listed have lapsed") && text.contains("--all-time"),
+        "the collapse must announce itself, name its denominator, and name the way back: {text}"
+    );
+
+    // The way back works.
+    let spelled = b.run("uuid-alice", &["claims", "--all-time"]);
+    assert!(spelled.contains("src/gone.rs"), "{spelled}");
+    assert!(
+        !spelled.contains("have lapsed"),
+        "and it does not also report a collapse it did not perform: {spelled}"
+    );
+
+    // The selection never moved: `--json` carries all three, exactly as before.
+    let json = b.json("uuid-alice", &["claims"]);
+    assert_eq!(
+        json["count"], 3,
+        "--json is untouched by a rendering change"
+    );
+    assert_eq!(json["total"], 3);
+
+    // And a board with nothing lapsed says nothing about lapsing — the absence row that proves
+    // the line above is conditional rather than always printed.
+    let c = Board::new();
+    c.run("uuid-bob", &["register", "--name", "bob"]);
+    c.run("uuid-bob", &["claim", "src/only.rs"]);
+    let clean = c.run("uuid-bob", &["claims"]);
+    assert!(clean.contains("src/only.rs"), "{clean}");
+    assert!(!clean.contains("lapsed"), "{clean}");
+}

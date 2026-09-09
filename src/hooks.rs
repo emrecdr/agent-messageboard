@@ -249,11 +249,54 @@ fn memory_events(v: &Vendor) -> Vec<(&'static str, Option<&'static str>)> {
     out
 }
 
+/// What an install should do about the memory hooks.
+///
+/// **Three states because two were a foot-gun that already fired** (D69). `--memory` was a bool
+/// describing the *complete* desired hook state, so a plain `amb install` — run for an unrelated
+/// mode change — silently took all three memory entries back out. [`memory_hooks`]'s own
+/// docstring records the cost: weeks of "evidence" accumulated from a feature that was switched
+/// off, while D59 was measurably approaching a verdict on it.
+///
+/// The removals *were* printed. Nobody was reading, which is why the fix is a default that
+/// preserves rather than a louder message: a warning that must be read to work is not a guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPlan {
+    /// `--memory`: install them.
+    Add,
+    /// `--no-memory`: remove them, and say so.
+    Remove,
+    /// Neither flag: whatever the document already had, unchanged and unmentioned.
+    ///
+    /// **"Any present" rather than "all three present", deliberately.** A partial install is a
+    /// state `amb doctor` already reports and already tells you to repair with `install --memory`;
+    /// resolving it to `Add` here restores the missing entry instead of taking a mode change as
+    /// permission to finish removing them.
+    Keep,
+}
+
+impl MemoryPlan {
+    /// Resolve to a plain "install them or not" against the document being edited.
+    fn wants(self, existing: &Value, v: &Vendor) -> bool {
+        match self {
+            MemoryPlan::Add => true,
+            MemoryPlan::Remove => false,
+            MemoryPlan::Keep => !memory_hooks(existing, v).0.is_empty(),
+        }
+    }
+}
+
 /// Plan the installation of delivery hooks into an existing settings document.
 ///
 /// Idempotent: installing twice adds nothing the second time. Non-destructive: other tools'
 /// hooks in the same events are preserved, and only our own entries are replaced.
-pub fn plan_install(existing: &Value, exe: &str, mode: Mode, memory: bool, v: &Vendor) -> Plan {
+pub fn plan_install(
+    existing: &Value,
+    exe: &str,
+    mode: Mode,
+    memory: MemoryPlan,
+    v: &Vendor,
+) -> Plan {
+    let memory = memory.wants(existing, v);
     let mut settings = existing.clone();
     // Ledgers, not labels: what was removed and what was added carry their content, so the
     // delta below can tell an identical re-add from a rewrite. Reduced to labels at the end.
@@ -1374,6 +1417,11 @@ mod tests {
     }
 
     fn plan_install(existing: &Value, exe: &str, mode: Mode, memory: bool) -> Plan {
+        let memory = if memory {
+            super::MemoryPlan::Add
+        } else {
+            super::MemoryPlan::Remove
+        };
         super::plan_install(existing, exe, mode, memory, &CLAUDE_CODE)
     }
     fn memory_state(settings: &Value) -> HookState {
@@ -1411,7 +1459,13 @@ mod tests {
     /// constant — the defect was that a correct constant reached the wrong vendor's file.
     #[test]
     fn a_vendors_memory_matcher_reaches_its_own_settings_and_claudes_does_not() {
-        let plan = super::plan_install(&json!({}), "/bin/amb", Mode::Turn, true, &OTHER);
+        let plan = super::plan_install(
+            &json!({}),
+            "/bin/amb",
+            Mode::Turn,
+            super::MemoryPlan::Add,
+            &OTHER,
+        );
         let m = plan.settings["hooks"]["BeforeTool"][0]["matcher"]
             .as_str()
             .expect("the memory lane installs with its vendor's matcher");
@@ -1433,7 +1487,13 @@ mod tests {
     /// The absence row is the load-bearing one.
     #[test]
     fn a_second_vendor_gets_its_own_events_and_paths_and_none_of_claudes() {
-        let plan = super::plan_install(&json!({}), "/bin/amb", Mode::Turn, true, &OTHER);
+        let plan = super::plan_install(
+            &json!({}),
+            "/bin/amb",
+            Mode::Turn,
+            super::MemoryPlan::Add,
+            &OTHER,
+        );
         let hooks = plan
             .settings
             .get("hooks")
@@ -2141,6 +2201,83 @@ mod tests {
                 assert!(m.get("matcher").is_none(), "{event}: {m}");
             }
         }
+    }
+
+    /// D69's regression, pinned as a truth table rather than as a list of needles.
+    ///
+    /// **This is the foot-gun that already fired.** `--memory` described the *complete* desired
+    /// hook state, so a plain `amb install` — run for an unrelated mode change — removed all three
+    /// memory entries. `memory_hooks`'s docstring records what that cost: weeks of "evidence"
+    /// accumulated from a feature that was switched off, while D59 was measurably approaching a
+    /// verdict on it. The removals were printed and nobody was reading, which is why the fix is a
+    /// default that preserves rather than a louder message.
+    ///
+    /// A truth table, because every row is a *presence* row for some other row's absence — the
+    /// trap M27 names, where an absence-only assertion proves nothing unless the enclosing block
+    /// rendered. Here `Keep`-on-a-document-with-none and `Remove` assert an absence, and
+    /// `Keep`-on-a-document-with-them and `Add` prove the mechanism can produce one at all.
+    #[test]
+    fn omitting_the_memory_flag_preserves_whatever_is_installed() {
+        let with = plan_install(&json!({}), "/bin/amb", Mode::Turn, true).settings;
+        let without = plan_install(&json!({}), "/bin/amb", Mode::Turn, false).settings;
+        let installed = |doc: &Value| memory_hooks(doc).0.len();
+        assert_eq!(installed(&with), 3, "fixture: all three present");
+        assert_eq!(installed(&without), 0, "fixture: none present");
+
+        for (label, before, plan, expected) in [
+            (
+                "keep, on a document that has them",
+                &with,
+                MemoryPlan::Keep,
+                3,
+            ),
+            (
+                "keep, on a document that has none",
+                &without,
+                MemoryPlan::Keep,
+                0,
+            ),
+            (
+                "add, on a document that has none",
+                &without,
+                MemoryPlan::Add,
+                3,
+            ),
+            (
+                "remove, on a document that has them",
+                &with,
+                MemoryPlan::Remove,
+                0,
+            ),
+            // The mode change that started it: same mode arithmetic, memory untouched.
+            ("keep, while narrowing the mode", &with, MemoryPlan::Keep, 3),
+        ] {
+            let after = super::plan_install(before, "/bin/amb", Mode::Session, plan, &CLAUDE_CODE);
+            assert_eq!(
+                installed(&after.settings),
+                expected,
+                "{label}: added {:?} removed {:?}",
+                after.added,
+                after.removed
+            );
+        }
+
+        // And the property the default exists for: preserving is a *no-op*, not a rewrite. A plan
+        // that removed and re-added the same entries would satisfy the counts above while still
+        // printing three alarming `-` lines at the user.
+        let untouched = super::plan_install(
+            &with,
+            "/bin/amb",
+            Mode::Turn,
+            MemoryPlan::Keep,
+            &CLAUDE_CODE,
+        );
+        assert!(
+            untouched.is_noop(),
+            "re-installing the same mode must say nothing about memory: added {:?} removed {:?}",
+            untouched.added,
+            untouched.removed
+        );
     }
 
     #[test]

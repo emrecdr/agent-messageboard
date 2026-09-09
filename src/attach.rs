@@ -37,10 +37,18 @@ pub struct Attachment {
 /// vectors in the tests, because a wrong digest would corrupt every provenance record silently —
 /// the exact class of failure this project treats as its worst.
 pub fn sha256_hex(data: &[u8]) -> String {
+    hex_of(Sha256::digest(data))
+}
+
+/// Lowercase hex of a finished digest, shared by the slice and streaming forms.
+///
+/// Split out so [`sha256_hex`] and [`read`] cannot disagree about the encoding: the NIST vectors
+/// pin this function through the slice form, and the streaming form is then correct by
+/// construction rather than by a second set of assertions.
+fn hex_of(digest: impl AsRef<[u8]>) -> String {
     use std::fmt::Write;
-    let digest = Sha256::digest(data);
     let mut s = String::with_capacity(64);
-    for b in digest.iter() {
+    for b in digest.as_ref() {
         let _ = write!(s, "{b:02x}");
     }
     s
@@ -52,15 +60,38 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// a dropped attachment would be precisely the silence this project's failures keep taking — a
 /// message that looks sent while citing nothing. Reuses [`Error::Io`] as `--body-file` does for the
 /// sibling case of a path that will not read.
+///
+/// **Streamed rather than read whole, because the whole file is never needed.** `std::fs::read`
+/// cost one resident byte per file byte: a 300 MB attachment measured 319,291,392 bytes of
+/// maximum resident set, to compute a 32-byte digest and a length. Nothing is stored but the
+/// digest and the count, so the file only ever has to pass *through* memory.
+///
+/// `bytes` is counted as the buffer passes rather than taken from `metadata()`, so it describes
+/// exactly what was hashed. A file that grows or shrinks under us then reports its own truth
+/// instead of a length that disagrees with the digest beside it — the two fields are rendered on
+/// one line as a provenance record, and a reader checks them together with `wc -c`.
 pub fn read(path: &str) -> Result<Attachment, Error> {
-    let data = std::fs::read(path).map_err(|source| Error::Io {
+    use std::io::Read;
+    let io = |source| Error::Io {
         context: format!("reading the attachment {path}"),
         source,
-    })?;
+    };
+    let mut file = std::fs::File::open(path).map_err(io)?;
+    let mut hasher = Sha256::new();
+    let mut bytes: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        bytes += n as u64;
+    }
     Ok(Attachment {
         path: path.to_string(),
-        bytes: data.len() as u64,
-        sha256: sha256_hex(&data),
+        bytes,
+        sha256: hex_of(hasher.finalize()),
     })
 }
 
@@ -79,11 +110,14 @@ pub fn read(path: &str) -> Result<Attachment, Error> {
 /// forged line is indistinguishable from a true one, which is the half containment at the caller
 /// cannot fix.
 ///
-/// **[`crate::delivery::breaks_grammar`] rather than [`crate::delivery::quoted`]**, deliberately.
+/// **[`crate::delivery::flattened`] rather than [`crate::delivery::quoted`]**, deliberately.
 /// `quoted` is built for an injection field: it also collapses space runs and truncates at
 /// `QUOTED_MAX`, and both are wrong here — a reader runs `sha256sum <path>`, so a path silently
 /// re-spaced or cut at 240 characters is a citation they cannot follow. Reusing the *predicate*
 /// keeps one definition of "what breaks a line" (M28) while leaving the path otherwise exact.
+///
+/// `flattened` was this module's own private `contained` until `claims` needed the identical rule
+/// for the identical reason; it now lives beside the predicate it is built on.
 pub fn render_block(attachments: &[Attachment]) -> String {
     if attachments.is_empty() {
         return String::new();
@@ -92,7 +126,7 @@ pub fn render_block(attachments: &[Attachment]) -> String {
     for a in attachments {
         s.push_str(&format!(
             "\n{} · {} bytes · sha256:{}",
-            contained(&a.path),
+            crate::delivery::flattened(&a.path),
             a.bytes,
             a.sha256
         ));
@@ -100,25 +134,56 @@ pub fn render_block(attachments: &[Attachment]) -> String {
     s
 }
 
-/// Flatten anything that would break this block's one-line-per-attachment grammar.
-///
-/// Everything else is passed through byte-for-byte: the path's job is to be pasted into
-/// `sha256sum`, so it is mangled as little as the grammar allows.
-fn contained(path: &str) -> String {
-    path.chars()
-        .map(|c| {
-            if crate::delivery::breaks_grammar(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The property that makes streaming safe: the chunked hash equals the whole-file hash.
+    ///
+    /// **Across a buffer boundary specifically.** A digest fed in 64 KiB chunks is only equal to
+    /// one fed the whole slice if every chunk is passed in order and none is dropped or repeated —
+    /// and the sizes below straddle the boundary in both directions, so an off-by-one in the loop
+    /// cannot pass. `sha256_hex` keeps the NIST vectors and is the fixed point both forms are
+    /// measured against; this asserts the new path against the old one rather than against a
+    /// second hand-written expectation, which would drift.
+    ///
+    /// `bytes` is asserted alongside, because the two are rendered on one line as a provenance
+    /// record and a reader checks them together.
+    #[test]
+    fn streaming_a_file_hashes_and_counts_it_exactly_as_reading_it_whole_would() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        const BUF: usize = 64 * 1024;
+        for len in [0, 1, BUF - 1, BUF, BUF + 1, 3 * BUF + 7] {
+            // Not a constant byte: a loop that re-hashed one chunk twice would still agree with
+            // itself on a uniform file. The pattern makes position matter.
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let path = dir.path().join(format!("f{len}"));
+            std::fs::write(&path, &data).expect("write");
+            let a = read(path.to_str().expect("utf8")).expect("read");
+            assert_eq!(a.sha256, sha256_hex(&data), "digest differs at len {len}");
+            assert_eq!(a.bytes, len as u64, "byte count differs at len {len}");
+        }
+    }
+
+    /// An unreadable path is still an error rather than a silent zero-byte attachment.
+    ///
+    /// The streaming rewrite moved the failure from `fs::read` to `File::open`, and an empty file
+    /// and a missing one now reach the same loop. Nothing must have degraded into "0 bytes,
+    /// sha256 of nothing" — which is a *valid-looking* provenance record for a file that is not
+    /// there, and exactly the silence this module's docstring refuses.
+    #[test]
+    fn a_missing_attachment_is_an_error_and_not_an_empty_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nope");
+        assert!(read(missing.to_str().expect("utf8")).is_err());
+
+        // The presence row: a genuinely empty file is a legal attachment and hashes as one.
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, b"").expect("write");
+        let a = read(empty.to_str().expect("utf8")).expect("an empty file is readable");
+        assert_eq!(a.bytes, 0);
+        assert_eq!(a.sha256, sha256_hex(b""));
+    }
 
     /// The digest is correct, checked against the published NIST vectors.
     ///

@@ -50,6 +50,27 @@ pub enum Error {
     #[error("invalid address {input:?}: {reason}")]
     BadAddress { input: String, reason: String },
 
+    /// An argument that is not an address, refused for a reason of its own.
+    ///
+    /// **[`Error::BadAddress`] was carrying four of these and the message was a lie in every
+    /// one.** `amb --json install --vendor nope` answered
+    /// `{"kind":"bad_address","message":"invalid address \"nope\": unknown vendor…"}` — a vendor
+    /// is not an address, and an agent branching on `kind` was told to look at its recipient. The
+    /// same sentence covered a bad `--mode`, an empty claim path and a missing `--transcript`.
+    ///
+    /// Naming the flag rather than folding it into the reason is what makes the message usable
+    /// without the command that produced it, which is the position a `--json` consumer reads it
+    /// from.
+    ///
+    /// Exit 64 (`USAGE`), the same as the variant it was split out of, so no caller's exit-code
+    /// branch changes. Only the `kind` and the wording become true.
+    #[error("invalid value {input:?} for {flag}: {reason}")]
+    BadArgument {
+        flag: &'static str,
+        input: String,
+        reason: String,
+    },
+
     #[error("no message with id {0}")]
     NoSuchMessage(i64),
 
@@ -170,6 +191,32 @@ pub enum Error {
     )]
     BodyTooLarge { chars: usize, max: usize },
 
+    /// A `--body-file` too large to be a legal body, refused on its size before it is read.
+    ///
+    /// **Separate from [`Error::BodyTooLarge`] because it measures a different thing, and saying
+    /// so is the whole point.** That variant reports an exact character count, which is only
+    /// knowable once the file is in memory — and reading a multi-gigabyte file to discover it is
+    /// a hundred times over the cap is the cost this avoids. A character occupies at most four
+    /// bytes in UTF-8, so a file longer than `4 × max` bytes *cannot* be under the cap whatever
+    /// it contains; that is a sound refusal, and it is the only one bytes can support. Anything
+    /// smaller is read and counted exactly, as before.
+    ///
+    /// Reporting bytes rather than an estimated character count keeps the number in the message
+    /// one the reader can reproduce with `wc -c`. A lower bound presented as an exact count would
+    /// be this codebase's most-documented failure — a number that is wrong for the question the
+    /// reader is asking of it.
+    #[error(
+        "{path} is {bytes} bytes, and a body is capped at {max} characters \u{2014} which cannot \
+         exceed {max_bytes} bytes in UTF-8, so this file is too large whatever it contains. \
+         Refused before reading it. Send it with --attach instead."
+    )]
+    BodyFileTooLarge {
+        path: String,
+        bytes: u64,
+        max: usize,
+        max_bytes: u64,
+    },
+
     /// `subject`, claim `intent`, or a display `name` past its cap — `BodyTooLarge`'s reasoning
     /// at header scale. One variant for the three siblings because the message is the same
     /// sentence with a different noun, and three copies would drift (M28's rule for constants
@@ -183,6 +230,29 @@ pub enum Error {
         chars: usize,
         max: usize,
     },
+
+    /// A *declared* field holding a character that would break the line it is rendered on.
+    ///
+    /// **The belt, not the braces, and the distinction decides where it may be raised.**
+    /// Containment at the renderer is what actually holds the rule — for rows already on the
+    /// board, for a row written by an older binary, and for every renderer added later (M23,
+    /// D90, D125). Refusal only adds the courtesy of telling somebody who can still choose
+    /// another value, which is D18's argument for making a name clash an error rather than a
+    /// silent fallback, and D106's for a cap that reaches the sender.
+    ///
+    /// **So it is raised on declared input only.** An `--name` and an `amb claim` path were typed
+    /// by an agent that is still there to retype them. A path the `PostToolUse` hook *observed*
+    /// was not: it records what an agent already did, a filename may legally contain a newline on
+    /// Unix, and refusing there would drop the claim with nobody watching — this project's
+    /// signature failure, and strictly worse than the forgery it would prevent.
+    ///
+    /// `FieldTooLarge` is about size and reusing it here would lie about why the value was
+    /// refused.
+    #[error(
+        "{field} contains U+{ch:04X}, which would break the line it is rendered on \u{2014} \
+         choose a value without control or separator characters"
+    )]
+    FieldNotRenderable { field: &'static str, ch: u32 },
 
     /// The board file is unreadable as a database — the one failure where "delete it" is the
     /// documented remedy, so the error says so at the moment it is needed (D15, U9) rather
@@ -294,6 +364,7 @@ impl Error {
             Error::SyncedVolume { .. } => "synced_volume",
             Error::RemoteVolume { .. } => "remote_volume",
             Error::BadAddress { .. } => "bad_address",
+            Error::BadArgument { .. } => "bad_argument",
             Error::NoSuchMessage(_) => "no_such_message",
             Error::DirtyMigration { .. } => "dirty_migration",
             Error::NotYourMessage { .. } => "not_your_message",
@@ -309,7 +380,9 @@ impl Error {
             Error::InsideRepository { .. } => "inside_repository",
             Error::BadDuration { .. } => "bad_duration",
             Error::BodyTooLarge { .. } => "body_too_large",
+            Error::BodyFileTooLarge { .. } => "body_file_too_large",
             Error::FieldTooLarge { .. } => "field_too_large",
+            Error::FieldNotRenderable { .. } => "field_not_renderable",
             Error::BadKind { .. } => "bad_kind",
             Error::CorruptBoard { .. } => "corrupt_board",
             Error::MissingBody => "missing_body",
@@ -344,6 +417,9 @@ impl Error {
             | Error::BadDuration { .. }
             | Error::BodyTooLarge { .. }
             | Error::FieldTooLarge { .. }
+            | Error::FieldNotRenderable { .. }
+            | Error::BodyFileTooLarge { .. }
+            | Error::BadArgument { .. }
             | Error::BadKind { .. }
             | Error::MissingBody
             | Error::NotYourMessage { .. }

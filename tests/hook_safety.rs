@@ -884,3 +884,172 @@ fn a_foreign_global_is_counted_once_and_never_spelled_out() {
         "`amb inbox` must still hold what the hook withheld: {inbox}"
     );
 }
+
+/// D69's regression, pinned at the layer it actually happened on: the real binary, a real
+/// settings file.
+///
+/// **This is the one that was missing.** `hooks.rs` has always had pure tests over
+/// `plan_install`, and the failure still shipped — because it was never about the plan being
+/// wrong. It was about which plan a plain `amb install` asks for. Only a test that spells the
+/// argv the way a person does can see that, which is M20's rule: count the layers the rule passes
+/// through, and suspect the outermost.
+#[test]
+fn a_later_install_leaves_the_memory_hooks_alone() {
+    let b = Board::new();
+    let settings = seed_settings(&b, "{}");
+    let memory_entries = |label: &str| -> usize {
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).expect("read")).expect("json");
+        let n = doc.to_string().matches("amb hook memory").count();
+        println!("{label}: {n} memory entries");
+        n
+    };
+
+    b.run("uuid-a", &["install", "--mode", "turn", "--memory"]);
+    let installed = memory_entries("after --memory");
+    assert!(installed > 0, "fixture: the memory hooks must be installed");
+
+    // The exact command that caused D69: an unrelated mode change, with no memory flag.
+    let out = b.run("uuid-a", &["install", "--mode", "session"]);
+    assert_eq!(
+        memory_entries("after a plain install"),
+        installed,
+        "a plain `amb install` must not remove the memory hooks"
+    );
+    assert!(
+        !out.contains("(memory)"),
+        "and must not mention them at all, since it changed nothing about them: {out}"
+    );
+
+    // The presence row: removal is still reachable, and still says so. Without this the
+    // assertions above would also pass on a build where `--no-memory` did nothing.
+    let out = b.run("uuid-a", &["install", "--mode", "session", "--no-memory"]);
+    assert_eq!(memory_entries("after --no-memory"), 0);
+    assert!(
+        out.contains("(memory)"),
+        "removing them must be announced: {out}"
+    );
+}
+
+/// Every hook mode still exits 0 when its reader has gone away.
+///
+/// **This is D9's invariant against a condition nothing in the suite had ever created**, and it
+/// was already broken before the `SIGPIPE` work went anywhere near it: a `Stop` hook whose stdout
+/// pipe was closed exited **101** with a Rust backtrace notice on stderr, inside somebody else's
+/// session. `println!` panics on any stdout error, and a write to a pipe with no reader fails
+/// immediately with `EPIPE` whatever its size — which is why buffer arithmetic is not what makes
+/// this reproduce, and why a small fixture sees it just as well as a large one.
+///
+/// **Enumerated over the modes rather than asserted on one**, which is M23's rule: the first fix
+/// routed two of the three hook writes through the safe emitter and the third — the delivery path
+/// every installed `Stop` hook actually takes — was found only because this test named the mode
+/// it used. Fixing one instance trains attention on the thing fixed rather than on its siblings.
+///
+/// [`crate::common::Board::cmd_mem`] for `memory`, which needs a vault or it returns before it
+/// would print anything and the row proves nothing.
+#[test]
+fn no_hook_mode_panics_when_its_reader_has_gone_away() {
+    let b = Board::new();
+    b.run("uuid-alice", &["register", "--name", "alice"]);
+    b.run("uuid-bob", &["register", "--name", "bob"]);
+    for i in 0..12 {
+        b.run(
+            "uuid-alice",
+            &[
+                "send",
+                "bob",
+                "--subject",
+                &format!("subject {i}"),
+                "--body",
+                "x",
+            ],
+        );
+    }
+
+    for mode in ["session", "turn", "monitor", "memory"] {
+        let mut c = if mode == "memory" {
+            b.cmd_mem("uuid-bob")
+        } else {
+            b.cmd("uuid-bob")
+        };
+        c.args(["hook", mode]);
+        c.stdin(std::process::Stdio::piped());
+        c.stdout(std::process::Stdio::piped());
+        c.stderr(std::process::Stdio::piped());
+        let mut child = c.spawn().expect("spawn");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().expect("stdin");
+            let _ = stdin.write_all(START.as_bytes());
+        }
+        // The reader goes away before the child writes a byte.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("wait");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "hook {mode}: D9 requires exit 0 even when the reader has gone \
+             (signal {:?}): {stderr}",
+            std::os::unix::process::ExitStatusExt::signal(&out.status)
+        );
+        assert!(
+            !stderr.contains("panicked"),
+            "hook {mode}: a panic reached somebody else's session: {stderr}"
+        );
+    }
+}
+
+/// The stale-binary notice is written on the same terms as everything else a hook emits.
+///
+/// **Written because the guard on that line could not be proven by deleting it.** Reverting it to
+/// `println!` left `no_hook_mode_panics_when_its_reader_has_gone_away` green, because that
+/// fixture's board is never newer than the binary and the branch is never evaluated. A guard
+/// whose test cannot reach it is M17's shape, and "known residual" is not a third state — so this
+/// reaches it, by stamping the board forward exactly as
+/// `a_binary_older_than_the_board_says_so_instead_of_going_quiet` does.
+///
+/// The condition it covers is not hypothetical: this is the notice a session gets *because* its
+/// copy of `amb` is stale, which is the one moment the reader is most likely to be a pipeline
+/// somebody is debugging with.
+#[test]
+fn the_stale_binary_notice_survives_a_reader_that_has_gone_away() {
+    let b = Board::new();
+    b.run("alice", &["register", "--name", "alice"]);
+    {
+        let conn = b.sqlite();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("read version");
+        conn.execute_batch(&format!("PRAGMA user_version = {}", v + 1))
+            .expect("stamp forward");
+    }
+    // The fixture reaches the branch: with a reader attached, the notice is actually produced.
+    let (code, out) = b.hook("alice", "session", START);
+    assert_eq!(code, 0);
+    let ctx = injected(&out).expect("the notice must be emitted at all, or this proves nothing");
+    assert!(ctx.contains("not receiving mail"), "{ctx}");
+
+    // And now with nobody on the other end.
+    let mut c = b.cmd("alice");
+    c.args(["hook", "session"]);
+    c.stdin(std::process::Stdio::piped());
+    c.stdout(std::process::Stdio::piped());
+    c.stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().expect("spawn");
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("stdin");
+        let _ = stdin.write_all(START.as_bytes());
+    }
+    drop(child.stdout.take());
+    let out = child.wait_with_output().expect("wait");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a stale binary reporting itself must still exit 0: {stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}

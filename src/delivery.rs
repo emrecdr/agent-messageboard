@@ -66,7 +66,7 @@ pub const PRIMER: &str = "\
   amb send <to> --subject S --body B   (--kind question|proposal · --body-file F for code)
       <to> is  alice  ·  alice@otherproject  ·  @  (everyone here)  ·  @@  (everyone, everywhere)
   amb agents                     who else is on the board
-  amb claims [--live]            who holds what · bare also lists lapsed claims, --live does not
+  amb claims [--all-time]        who holds what · lapsed holds are counted, --all-time lists them
   amb claim <path> --intent \"...\"  say what you are about to work on — advisory, never blocks
 Add --json to any command for structured output.";
 
@@ -129,7 +129,7 @@ pub const QUOTED_MAX: usize = 240;
 /// U+200C/U+200D (ZWNJ/ZWJ) are load-bearing in Persian and Indic scripts and in every ZWJ emoji
 /// sequence, so sweeping the category would mangle legitimate names to buy nothing — neither
 /// joiner reorders or terminates anything. U+200B is swept: it is invisible and joins nothing.
-pub(crate) fn breaks_grammar(c: char) -> bool {
+pub fn breaks_grammar(c: char) -> bool {
     c.is_control()
         || matches!(c,
             // Zl / Zp — line and paragraph separators.
@@ -139,6 +139,28 @@ pub(crate) fn breaks_grammar(c: char) -> bool {
             // Bidi embeddings, overrides and isolates — the ones that do not self-terminate.
             | '\u{202A}'..='\u{202E}'
             | '\u{2066}'..='\u{2069}')
+}
+
+/// Flatten anything that would break the line a *path-like* value is rendered on, and change
+/// nothing else.
+///
+/// **The third containment, and the reason there are three is that they mangle by different
+/// amounts on purpose.** [`quoted`] is built for an injection field, so it also collapses runs of
+/// spaces and truncates at [`QUOTED_MAX`]; [`speaker`] additionally degrades a `"` because that
+/// character is grammar in an attribution position. Both are wrong for a path: a reader pastes it
+/// into `sha256sum` or `git log --`, so a path silently re-spaced or cut at 240 characters is a
+/// citation they cannot follow. Reusing the *predicate* keeps one definition of "what breaks a
+/// line" (M28) while leaving the value otherwise byte-exact.
+///
+/// Lifted out of `attach.rs`, where it was written for D142's forged second attachment entry and
+/// was private. `claims` needs exactly the same treatment for exactly the same reason — a
+/// filename may legally contain a newline on Unix — and a second copy is how a rule acquires two
+/// definitions that drift.
+pub fn flattened(field: &str) -> String {
+    field
+        .chars()
+        .map(|c| if breaks_grammar(c) { ' ' } else { c })
+        .collect()
 }
 
 /// Render one attacker-controlled field so it cannot escape the line it belongs on.
@@ -429,12 +451,18 @@ impl Limits {
 /// **The newest are kept, not the first.** `messages::inbox` orders ascending by id, so taking a
 /// prefix would spell out the oldest and count the newest — the inverse of what a reader asking
 /// "what is waiting for me" wants. The kept window is rendered in the order it arrived.
+///
+/// **And unread outranks new, which is why `shown` is a `Vec` of references rather than a slice**
+/// (D146). A window that simply took the newest `n` could hide an unread message behind `n` read
+/// ones while the header said `1 unread` — the reader is told something is waiting and then shown
+/// everything except it. That is this project's signature failure on the command its own primer
+/// tells every agent to run first (D90). The selection is therefore not contiguous.
 // No `PartialEq`: `Message` has none, and a listing is compared by what a test asserts about
 // `shown`/`hidden`/`unread` rather than as a value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Listing<'a> {
-    /// Exactly what will be rendered.
-    pub shown: &'a [Message],
+    /// Exactly what will be rendered, in arrival order.
+    pub shown: Vec<&'a Message>,
     /// How many were left out. `0` when nothing was.
     pub hidden: usize,
     /// Unread across **everything selected**, not only across [`Listing::shown`].
@@ -462,17 +490,38 @@ impl Listing<'_> {
 /// is one function rather than a slice at the call site.
 pub fn listing(msgs: &[Message], limit: Option<usize>) -> Listing<'_> {
     let unread = msgs.iter().filter(|m| m.read == Some(false)).count();
-    match limit {
-        Some(n) if msgs.len() > n => Listing {
-            shown: &msgs[msgs.len() - n..],
-            hidden: msgs.len() - n,
-            unread,
-        },
-        _ => Listing {
-            shown: msgs,
+    let Some(n) = limit.filter(|n| msgs.len() > *n) else {
+        return Listing {
+            shown: msgs.iter().collect(),
             hidden: 0,
             unread,
-        },
+        };
+    };
+    // **Unread first, then the newest read rows — and the property to hold onto is that no unread
+    // message is ever hidden while a read one is shown** (D146). Asserting that one sentence
+    // covers every window size, which is worth more than a needle list for any particular `n`
+    // (M27's rule about enumerations).
+    //
+    // `read == Some(false)` rather than `!= Some(true)`: `None` means "this constructor could not
+    // know", and treating unknown as unread would promote every row on a surface that carries no
+    // read information, quietly inverting the window for callers that have nothing to say about
+    // it. The header already makes the same distinction.
+    let mut keep: Vec<&Message> = msgs.iter().filter(|m| m.read == Some(false)).collect();
+    if keep.len() > n {
+        keep.drain(..keep.len() - n);
+    } else {
+        let room = n - keep.len();
+        let mut read: Vec<&Message> = msgs.iter().filter(|m| m.read != Some(false)).collect();
+        read.drain(..read.len().saturating_sub(room));
+        keep.extend(read);
+    }
+    // Rendered in the order it arrived, whatever order it was selected in: `messages::inbox`
+    // sorts ascending by id, and a reader scanning a thread depends on that holding.
+    keep.sort_unstable_by_key(|m| m.id);
+    Listing {
+        hidden: msgs.len() - keep.len(),
+        shown: keep,
+        unread,
     }
 }
 
@@ -799,7 +848,7 @@ pub fn render_inbox(
     narrowed: Option<&str>,
     body_limit: Option<usize>,
 ) -> String {
-    let msgs = view.shown;
+    let msgs = &view.shown;
     if msgs.is_empty() {
         return match narrowed {
             None => format!("no messages for {me_name} in {me_project}"),
@@ -1140,6 +1189,66 @@ mod tests {
             superseded_by: None,
             urgent: false,
             read: None,
+        }
+    }
+
+    /// **The window never hides an unread message while showing a read one** (D146).
+    ///
+    /// A property over every window size rather than a needle list for one of them, which is
+    /// M27's rule: an enumeration closes only the cases somebody thought of. Before this, `amb
+    /// inbox` took the newest `n` regardless of read state, so a header saying `1 unread` could
+    /// sit above twenty-five messages that were all read — the reader is told something is
+    /// waiting and then shown everything except it. On the command the primer tells every agent
+    /// to run first (D90).
+    ///
+    /// The fixture interleaves read and unread so that a window taking a contiguous tail is
+    /// *guaranteed* to be wrong for some `n` — a fixture with the unread rows already newest
+    /// would pass against the old code and prove nothing.
+    #[test]
+    fn no_unread_message_is_hidden_while_a_read_one_is_shown() {
+        let msgs: Vec<Message> = (1..=30)
+            .map(|id| {
+                let mut m = msg(id, Some("uuid-bob"), None);
+                // The unread ones are the OLDEST, which is the arrangement the old window lost.
+                m.read = Some(id > 6);
+                m
+            })
+            .collect();
+        let unread_ids: Vec<i64> = msgs
+            .iter()
+            .filter(|m| m.read == Some(false))
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(unread_ids.len(), 6, "fixture");
+
+        for n in 1..=35 {
+            let view = listing(&msgs, Some(n));
+            let shown: Vec<i64> = view.shown.iter().map(|m| m.id).collect();
+            let shown_read = view.shown.iter().filter(|m| m.read == Some(true)).count();
+            let hidden_unread = unread_ids.iter().filter(|id| !shown.contains(id)).count();
+            assert!(
+                hidden_unread == 0 || shown_read == 0,
+                "n={n}: {hidden_unread} unread hidden while {shown_read} read were shown: {shown:?}"
+            );
+            // The window is still full, still bounded, and still counted honestly.
+            assert_eq!(
+                shown.len(),
+                n.min(msgs.len()),
+                "n={n}: the window must fill"
+            );
+            assert_eq!(
+                view.total(),
+                msgs.len(),
+                "n={n}: total counts everything selected"
+            );
+            assert_eq!(
+                view.unread, 6,
+                "n={n}: unread counts everything, not the window"
+            );
+            // Arrival order is preserved whatever order the selection happened in.
+            let mut sorted = shown.clone();
+            sorted.sort_unstable();
+            assert_eq!(shown, sorted, "n={n}: rows must render in arrival order");
         }
     }
 
@@ -2354,13 +2463,18 @@ mod tests {
             "amb claim <path>",
             "--unread",
             "--body-file",
-            // The flag that makes `amb claims` answer the question the banner used to *claim* it
-            // answered. The default lists lapsed rows deliberately — they degrade into a lead —
-            // but the line said "right now" and this flag appeared nowhere an agent reads.
-            // Measured when found: 39 lines for this project of which 12 were live, and 230
-            // machine-wide of which 200 had lapsed. U11 fixed the same shape on the scope axis
-            // by adding `--all`; this is the time axis.
-            "--live",
+            // **This entry was `--live`, and it moved rather than went away** (D147). `--live`
+            // earned its primer line because the default spelled out every lapsed row while the
+            // banner said "right now" — measured then at 39 lines for this project of which 12
+            // were live, and 230 machine-wide of which 200 had lapsed. The listing now collapses
+            // lapsed rows by default, so the default answers that question and the flag no longer
+            // buys an agent anything a permanent primer line is worth (D24).
+            //
+            // What an agent now needs told is the way *back* to the leads, because that is the
+            // direction the default no longer serves. `--live` still exists and still filters the
+            // selection — which is a different axis, visible in `--json` — and is left to
+            // `--help`, exactly as `--limit` below is left to the line that prints when it bites.
+            "--all-time",
             // Ten of ten messages on a real board were the default kind, while the banner has
             // rendered `[direct·proposal]` all along: the label was visible and the flag that
             // sets it was not (U9).

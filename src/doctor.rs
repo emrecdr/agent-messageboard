@@ -8,9 +8,12 @@
 //! fingerprint that makes the comparison possible; until now nothing performed the comparison.
 //!
 //! D69 added a second instance of the same shape from the other side: `amb install --memory`
-//! describes the *complete* desired hook state, so a later `amb install` for an unrelated mode
-//! change removed all three memory entries, and D59 spent weeks accumulating withdrawal evidence
-//! about a feature that was switched off. [`crate::hooks::HookState`] answers that one — but it
+//! used to describe the *complete* desired hook state, so a later `amb install` for an unrelated
+//! mode change removed all three memory entries, and D59 spent weeks accumulating withdrawal
+//! evidence about a feature that was switched off. The default now preserves them and
+//! `--no-memory` is the explicit removal, so this check reports a state that is reached
+//! deliberately rather than one an unrelated command caused. [`crate::hooks::HookState`] answers
+//! that one — but it
 //! cannot answer the stale-binary one, because a stale binary is still "ours" by
 //! [`crate::hooks::command_is_ours`], which matches the file name and never the path (D28).
 //!
@@ -710,8 +713,9 @@ pub fn gather(now: f64, board: Option<&Path>) -> Report {
                     "hooks",
                     Health::Warn,
                     format!(
-                        "memory hooks missing on {} — `amb install --memory` restores them. A \
-                         later `amb install` without --memory removes every one of them (D69)",
+                        "memory hooks missing on {} — `amb install --memory` restores them. \
+                         Omitting the flag now preserves whatever is installed; `--no-memory` is \
+                         what removes them (D69)",
                         missing.join(", ")
                     ),
                 )

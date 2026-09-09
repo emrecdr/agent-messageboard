@@ -70,6 +70,10 @@ CREATE TABLE agents (
   last_seen    REAL NOT NULL       -- refreshed by every command; no heartbeat obligation
 );
 CREATE INDEX ix_agents_project ON agents(project, last_seen);
+CREATE UNIQUE INDEX ux_agents_name ON agents(project, name);   -- a display name is unique per
+                                                               -- project, so D18 can surface a
+                                                               -- clash as an error to the agent
+                                                               -- that can still choose another
 
 CREATE TABLE messages (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,7 +97,13 @@ CREATE TABLE messages (
   -- is offered *per recipient*, so counting per message would silence a broadcast for everyone
   -- because one agent ignored it (D23). The counter is in `reads`.
 );
-CREATE INDEX ix_inbox ON messages(to_proj, to_agent, id);
+-- Two indexes, not one. A single `(to_proj, to_agent, id)` cannot serve the 2x2: a direct
+-- message leaves `to_proj` informational, so the leading column is not the one being filtered
+-- on, and the planner scanned. Split at schema 15 (D122).
+CREATE INDEX ix_inbox_proj  ON messages(to_proj, id);
+CREATE INDEX ix_inbox_agent ON messages(to_agent, id);
+-- Partial: only rows that retract something, which is a few dozen out of hundreds (D140).
+CREATE INDEX ix_messages_supersedes ON messages(supersedes) WHERE supersedes IS NOT NULL;
 
 CREATE TABLE reads (
   msg_id       INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,

@@ -468,18 +468,47 @@ pub fn resolve(conn: &Connection, input: &str) -> Result<NoteId> {
     }
 }
 
+/// What lies outside the scope a miss was searched in.
+///
+/// **Three outcomes, not two, and a bare count could not tell two of them apart** (D89). "I did
+/// not look elsewhere" and "I looked elsewhere and found nothing" are opposite answers that a
+/// `usize` renders identically as `0` — which is the exact confusion this type exists to prevent,
+/// on the surface where that confusion was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Elsewhere {
+    /// The search was already unscoped, so there is nowhere else it could have looked.
+    Everywhere,
+    /// Scoped to one project. `matching` is how many notes the *same query* finds outside it.
+    Beyond { project: String, matching: usize },
+}
+
 /// `amb memory recall`'s human output.
 ///
-/// **Pure, for D92's reason**, and the empty case is the one that matters. A search that found
-/// nothing is the reading D89 exists to make possible — `no notes match` and no output at all are
-/// opposite answers, and only one of them tells the reader the mechanism ran.
+/// **Pure, for D92's reason**, and the empty case is the one that matters.
+///
+/// **`no notes match` was printed while 182 notes sat in other scopes** — D89's own rule ("a miss
+/// and an absence must not print the same sentence") applied to `amb inbox` and not to the
+/// command the memory banner tells every agent to run. The reader's next move after a bare miss
+/// is to stop looking, so a scoped miss now names its scope and says what a wider search would
+/// find. Rendering only; what is *searched* is unchanged.
 ///
 /// A retired note is shown with its status rather than hidden: `recall` is a person asking, and
 /// the superseded thing is often exactly what they are looking for. That is the opposite of the
 /// injection rule, where retired notes are excluded, and the divergence is deliberate.
-pub fn render_recall(notes: &[IndexedNote], at: f64) -> String {
+pub fn render_recall(notes: &[IndexedNote], at: f64, elsewhere: &Elsewhere) -> String {
     if notes.is_empty() {
-        return "no notes match\n".into();
+        return match elsewhere {
+            Elsewhere::Everywhere => "no notes match anywhere in the vault\n".into(),
+            // Naming the remedy, because a reader who has just been handed a zero needs to know
+            // which kind it is and what to do about it.
+            Elsewhere::Beyond { project, matching } if *matching > 0 => format!(
+                "no notes match in {project} — {matching} elsewhere in the vault do; \
+                 `--all-projects` searches every project\n"
+            ),
+            Elsewhere::Beyond { project, .. } => {
+                format!("no notes match in {project}, and none in any other project either\n")
+            }
+        };
     }
     let mut out = String::new();
     for n in notes {
@@ -524,7 +553,60 @@ mod tests {
     /// that never ran looks like.
     #[test]
     fn a_search_that_matched_nothing_says_so_rather_than_printing_nothing() {
-        assert_eq!(render_recall(&[], 0.0), "no notes match\n");
+        assert_eq!(
+            render_recall(&[], 0.0, &Elsewhere::Everywhere),
+            "no notes match anywhere in the vault\n"
+        );
+    }
+
+    /// A miss and an absence must not print the same sentence — and there are **three** of them.
+    ///
+    /// D89's rule reached `amb inbox` and not this command, so `no notes match` printed while 182
+    /// notes sat in other scopes. The reader's next move after a bare miss is to stop looking, so
+    /// the three outcomes have to be distinguishable: nothing anywhere, nothing here but
+    /// something over there, and nothing here *or* there.
+    ///
+    /// A truth table rather than a needle list, so each row's presence proves the others' absence
+    /// is real (M27) — a set of "does not contain" assertions would pass on a renderer that had
+    /// stopped emitting the block entirely.
+    #[test]
+    fn a_scoped_miss_names_its_scope_and_says_what_a_wider_search_would_find() {
+        let cases = [
+            (Elsewhere::Everywhere, "anywhere in the vault", ""),
+            (
+                Elsewhere::Beyond {
+                    project: "probeproj".into(),
+                    matching: 182,
+                },
+                "no notes match in probeproj",
+                "182 elsewhere",
+            ),
+            (
+                Elsewhere::Beyond {
+                    project: "probeproj".into(),
+                    matching: 0,
+                },
+                "none in any other project either",
+                "",
+            ),
+        ];
+        let mut seen: Vec<String> = Vec::new();
+        for (elsewhere, must, also) in cases {
+            let out = render_recall(&[], 0.0, &elsewhere);
+            crate::assert_rendered_shape("render_recall", &out);
+            assert!(out.contains(must), "{elsewhere:?}: {out}");
+            assert!(out.contains(also), "{elsewhere:?}: {out}");
+            // The remedy is only named when there is somewhere to go.
+            assert_eq!(
+                out.contains("--all-projects"),
+                matches!(elsewhere, Elsewhere::Beyond { matching, .. } if matching > 0),
+                "the remedy is named exactly when it would help: {out}"
+            );
+            seen.push(out);
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 3, "the three outcomes must be distinguishable");
     }
 
     /// **Retired notes are shown here, and hidden from injection.** The divergence is the point:
@@ -532,14 +614,18 @@ mod tests {
     /// session being injected into has not asked for anything.
     #[test]
     fn recall_shows_a_retired_note_and_marks_it_as_retired() {
-        let active = render_recall(&[recalled("a", ACTIVE, &[])], 0.0);
+        let active = render_recall(&[recalled("a", ACTIVE, &[])], 0.0, &Elsewhere::Everywhere);
         crate::assert_rendered_shape("render_recall", &active);
         assert!(
             !active.contains('['),
             "an active note is unadorned: {active}"
         );
 
-        let retired = render_recall(&[recalled("a", "superseded", &[])], 0.0);
+        let retired = render_recall(
+            &[recalled("a", "superseded", &[])],
+            0.0,
+            &Elsewhere::Everywhere,
+        );
         assert!(retired.contains("[superseded]"), "{retired}");
         assert!(
             retired.contains("nest/a"),
@@ -549,8 +635,15 @@ mod tests {
 
     #[test]
     fn the_paths_line_appears_only_when_the_note_declares_paths() {
-        assert!(!render_recall(&[recalled("a", ACTIVE, &[])], 0.0).contains("    "));
-        let with = render_recall(&[recalled("a", ACTIVE, &["src/a.rs", "src/b.rs"])], 0.0);
+        assert!(
+            !render_recall(&[recalled("a", ACTIVE, &[])], 0.0, &Elsewhere::Everywhere)
+                .contains("    ")
+        );
+        let with = render_recall(
+            &[recalled("a", ACTIVE, &["src/a.rs", "src/b.rs"])],
+            0.0,
+            &Elsewhere::Everywhere,
+        );
         assert!(with.contains("    src/a.rs, src/b.rs"), "{with}");
     }
     /// A file with the header this vault actually writes, for the matcher tests below.

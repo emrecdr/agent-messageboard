@@ -98,9 +98,10 @@ the machine executes the binary, twice per tool call, with every error swallowed
 requires that mail delivery never break a session. A substituted binary would therefore run
 everywhere and report nothing. That silence is the reason the provenance is here.
 
-**What it does not cover.** Building from source — `cargo install --path .`, which the README
-still leads with — produces no attestation, because nothing signed it; there the git history is
-the provenance. And an attestation says *who built it*, never that the code is correct.
+**What it does not cover.** Building from source — `./tools/install.sh` — produces no
+attestation, because nothing signed it; there the git history is the provenance. The README leads
+with the attested installer and routes source builds through that script, since `cargo install`
+leaves every hook on the machine pointing at a stale copy (D73, D94). And an attestation says *who built it*, never that the code is correct.
 
 If you are unsure whether something is in scope, report it privately anyway and let the triage
 sort it out.

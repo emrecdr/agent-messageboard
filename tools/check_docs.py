@@ -220,6 +220,58 @@ def examples_show_the_current_schema():
     return problems
 
 
+INDEX_DDL = re.compile(
+    r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s+ON\s+(\w+)", re.I
+)
+TABLE_DDL = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)", re.I)
+
+
+def _core_ddl():
+    """The DDL that builds a fresh board, with `db.rs`'s test helpers excluded.
+
+    `stage_schema_*` deliberately re-creates old shapes to exercise the migration ladder, so
+    reading past `#[cfg(test)]` would let a fixture's index count as a shipped one.
+    """
+    db = (ROOT / "src" / "db.rs").read_text(encoding="utf-8")
+    db = db.split("#[cfg(test)]")[0]
+    return (ROOT / "src" / "schema.sql").read_text(encoding="utf-8") + db
+
+
+def design_shows_every_index_on_the_tables_it_documents():
+    """`docs/DESIGN.md`'s schema block must agree with the schema, index for index.
+
+    **The stale block claimed an index that had not existed since schema 15.** It showed
+    `CREATE INDEX ix_inbox ON messages(to_proj, to_agent, id)`; D122 split that into
+    `ix_inbox_proj` and `ix_inbox_agent` precisely because one index cannot serve the 2x2 — a
+    direct message leaves `to_proj` informational, so the leading column is not the one being
+    filtered on and the planner scanned. A reader reasoning about inbox performance from that
+    document reached the opposite conclusion from the one the code supports. `ux_agents_name` and
+    `ix_messages_supersedes` were missing outright.
+
+    **Scoped by what the document itself declares, which is what keeps it mechanical.** DESIGN.md
+    documents the four core board tables; the memory layer's belong to MEMORY-DESIGN.md. So this
+    reads which tables DESIGN.md shows a `CREATE TABLE` for and requires the index sets to match
+    *for those tables only* — a new memory table cannot fail it, and a new index on `messages`
+    cannot escape it.
+
+    Both directions, and the second is the one that actually bit: an index that exists and is not
+    shown, and one that is shown and does not exist. A one-way check would have missed `ix_inbox`.
+    """
+    design = (ROOT / "docs" / "DESIGN.md").read_text(encoding="utf-8")
+    documented = set(TABLE_DDL.findall(design))
+    real, shown = {}, {}
+    for names, text in ((real, _core_ddl()), (shown, design)):
+        for index, table in INDEX_DDL.findall(text):
+            names.setdefault(table, set()).add(index)
+    problems = []
+    for table in sorted(documented):
+        for missing in sorted(real.get(table, set()) - shown.get(table, set())):
+            problems.append(f"docs/DESIGN.md shows table `{table}` but not its index `{missing}`")
+        for extra in sorted(shown.get(table, set()) - real.get(table, set())):
+            problems.append(f"docs/DESIGN.md shows index `{extra}` on `{table}`; nothing creates it")
+    return problems
+
+
 def records_are_uniquely_numbered():
     """Two records with the same number, which nothing else here could see.
 
@@ -584,6 +636,11 @@ def checks_can_still_fail():
         # without one. Rule 4 still fires on an empty file — loudly, on every question ever
         # deleted — so the check does not go fully vacuous, but three quarters of it would.
         "retirement claims in OPEN-QUESTIONS.md": RETIREMENT.findall(OPEN_QUESTIONS),
+        # Without this, `design_shows_every_index_on_the_tables_it_documents` passes
+        # cleanly on a DESIGN.md whose schema block someone deleted.
+        "indexes in docs/DESIGN.md": INDEX_DDL.findall(
+            (ROOT / "docs" / "DESIGN.md").read_text(encoding="utf-8")
+        ),
         "steps in tools/verify.sh": re.findall(
             r'^\s*run "', (ROOT / "tools" / "verify.sh").read_text(encoding="utf-8"), re.M
         ),
@@ -603,6 +660,7 @@ def main():
         + every_command_is_documented()
         + counts_are_current()
         + examples_show_the_current_schema()
+        + design_shows_every_index_on_the_tables_it_documents()
         + records_are_uniquely_numbered()
         + unreleased_is_honest()
         + the_gate_and_ci_run_the_same_checks()
