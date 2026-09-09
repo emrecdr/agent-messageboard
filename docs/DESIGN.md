@@ -269,9 +269,13 @@ amb agents  [--project P] [--live]       # the roster
 amb register [--name N]                  # optional; every command auto-registers
 amb claim   <path> [--intent "..."] [--ttl 4h]   # never blocks; reports conflicts
 amb release <path>                       # only ever your own claim
-amb claims  [--project P] [--live] [--raw]       # lapsed rows shown unless --live
-amb install [--mode session|turn|monitor] [--memory] [--dry-run]   # the flag set is the
-amb uninstall [--dry-run]                                           # complete desired state
+amb claims  [--project P] [--live] [--all-time] [--raw]  # lapsed rows are counted, not spelled
+                                                        # out, unless --all-time (D147). --live
+                                                        # filters the selection, so --json too
+amb install [--mode session|turn|monitor] [--memory|--no-memory] [--dry-run]
+                                         # --mode is the complete desired state; the memory flags
+                                         # are not — omitting them preserves what is there (D145)
+amb uninstall [--dry-run]                # removes only what install added
 amb doctor                               # what is silently wrong; always exits 0, read --json worst
 amb snapshot <path> [--all]              # markdown snapshot; refuses paths inside a repo (D11)
 amb hook    <mode>                       # internal; invoked by the installed hooks

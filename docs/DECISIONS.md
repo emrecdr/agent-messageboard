@@ -8643,3 +8643,64 @@ is not nothing.
 - **A `Vendor` field for the *shape* of the control** (where it lives, how it merges). One vendor
   has it and one confirmed does not; D111's ordering is that an abstraction waits for a second
   *confirmed different* case, which is still Cursor.
+
+---
+
+## D150 · The roster write is skipped when it would say nothing new
+
+**Decided 2026-09-09.** `identity::register` reads the agent's row before writing it, and returns
+the stored name unchanged when every field the upsert would set already matches and the row is
+younger than `ROSTER_REFRESH_SECS` (60 s). An **explicit** name never takes that path.
+
+### The problem it answers
+
+Every `amb` command and every hook invocation upserts the roster row — including `PostToolUse`,
+which fires after every file tool call, in every session on the machine. The write records a
+`last_seen` that nothing reads at that resolution: `is_alive` prefers the session pid, and falls
+back to a **fifteen-minute** recency window.
+
+Measured on a copy of the real board, three runs, best of each:
+
+| operation | cost |
+|---|---|
+| the upsert plus commit | **59.1 µs** |
+| the read that replaces it | **1.7 µs** |
+| ratio | **34×** |
+
+End to end afterwards: **50 consecutive `amb inbox` invocations produced 0 roster writes**, where
+before every one of them wrote. The saving is not really the microseconds — it is that each of
+those writes took SQLite's exclusive write lock on a board shared by every session on the machine.
+
+### Why the comparison is over every field and not just the clock
+
+`try_touch` writes `project`, `cwd` and `pid` as well as `last_seen`, and each genuinely changes:
+a session that moves between repositories changes the first two, and `pid` goes from unknown to
+known the moment the vendor's socket variable appears. Throttling on the clock alone would pin a
+stale project on the roster for up to a minute — and the project is what `@project` broadcasts are
+routed by, so that trades a cheap write for **mail delivered to the wrong place**. That is not the
+trade. Verified by hand: changing `AMB_PROJECT` is reflected on the next command, not a minute
+later.
+
+### Why 60 seconds
+
+Chosen against the thing that reads the field rather than as a round number. `last_seen` decides
+liveness only when no pid is known, and then against `ASSUMED_ALIVE_FOR_SECS` — 900 s. A minute of
+lag is 6.7% of that window, so no liveness answer changes.
+
+### Why an explicit name is exempt, and it is the load-bearing exemption
+
+`try_touch` is where D18's name clash surfaces as an error to the agent that can still choose
+another. A fast path that skipped it would turn a collision into a silent success. Every existing
+test of that rule passes an explicit name, so **nothing else in the suite would have noticed** —
+which is why the exemption is asserted directly rather than left to follow from the code.
+
+### What was rejected
+
+- **A background or periodic refresh.** It needs something to run between commands, and there is
+  no daemon (D3). The board is a log written by short-lived processes.
+- **Dropping `last_seen` and relying on the pid.** `session_pid` returns `None` on any vendor that
+  exports no socket variable, and the recency fallback is what keeps those vendors' rosters
+  meaningful (D21).
+- **A shorter window.** Below a few seconds the read stops paying for itself on a busy session,
+  which is the case the change exists for.
+- **Throttling `amb register` itself.** It is the one command whose entire purpose is the write.

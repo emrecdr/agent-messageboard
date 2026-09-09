@@ -96,6 +96,19 @@ and why the on-disk schema is deliberately not one of them.
 
 ### Changed
 
+- **The roster write is skipped when it would say nothing new** (D150). Every command and every
+  hook invocation upserted the agent's row — including `PostToolUse`, which fires after every file
+  tool call in every session on the machine — to record a `last_seen` that nothing reads at that
+  resolution. Measured on a copy of the real board: the upsert costs **59.1 µs** against **1.7 µs**
+  for the read that replaces it, and 50 consecutive `amb inbox` invocations now produce **0** roster
+  writes where before every one of them wrote. Each of those writes took SQLite's exclusive write
+  lock on a shared board.
+
+  Every field the upsert would set is compared, not just the clock: throttling on `last_seen` alone
+  would pin a stale `project` on the roster, and the project is what `@project` broadcasts route by.
+  An explicit `--name` is never throttled, because that path is where a name clash surfaces as an
+  error (D18).
+
 - **`amb` honours the host's `crossSessionInbound` setting** (D149). Claude Code has a reader-side
   control for mail from other sessions — `accept` / `hold` / `refuse` — and `amb` is a second
   channel into the same context that never consulted it, so a reader who set `refuse` still

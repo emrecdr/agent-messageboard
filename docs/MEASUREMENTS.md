@@ -5251,3 +5251,60 @@ is meaningless; both statements are in the table, which is the only way a ledger
 that must not be read as a verdict.**
 
 ---
+
+---
+
+## M76 · Three rounds after the audit landed, and the one real survivor was in a test I had just written
+
+**2026-09-09, `tools/mutants.sh` on `src/attach.rs`, `src/identity.rs`, `src/claims.rs`**, after
+`8b3f528..b8b92d8` rewrote or added code in all three. Nothing else was building: the peer's
+`nestwatch` campaign had been stopped and confirmed stopped before the first round started, because
+a result produced beside another cargo is void rather than weak (M17).
+
+| module | mutants | caught | missed | unviable | timeout | real survivors |
+|---|---|---|---|---|---|---|
+| `attach.rs` | 8 | 6 | 0 | 1 | 1 | 0 |
+| `identity.rs` | 113 | 97 | 10 | 6 | 0 | **3** |
+| `claims.rs` | 117 | 106 | 1 | 10 | 0 | 1, and it is equivalent |
+
+`cfg_phantoms.py` self-test passed on all three, 9 cfg shapes classified on darwin. Seven of
+`identity.rs`'s ten missed rows are `is_alive`, which is `#[cfg(unix)]` around `libc::kill` and not
+compiled in the shape mutated here — the tool split them out, which is what it is for (M46).
+
+### The real survivors were all one line, and it was mine
+
+`render_roster` is one of the renderers `8b3f528` added for D144. Its row separator is `if i > 0`,
+and three mutants lived: `>=`, `<`, `==`.
+
+`i < 0` is the one that matters. It emits **no separator at all**, so every agent on the board
+renders concatenated onto a single line — which destroys the exact property the function was
+written to keep. D144's whole argument is *one field, one line*, and the mutant that abolishes
+lines survived the test written to defend it.
+
+**Why the test could not see it: the fixture had one row.** With a single agent, `i > 0` is never
+evaluated. That is M17's shape — a fixture that never reaches the guarded branch — arriving inside
+a test written against M23, by the person who had just read both. The containment assertions still
+passed under the mutant, because they ask what a line *starts with*, and one long line still
+starts with a name: a needle on one side of the damage, which is M24's rule about the space
+between needles.
+
+The fixture is now two rows and asserts *two lines*. All three survivors reproduce as RED against
+it, checked one at a time.
+
+### The `claims.rs` survivor is equivalent, and saying so is the finding
+
+`visible`'s `Some(n) if claims.len() > n` survived `>=`. It is not a weak test — at `len == n` the
+two branches are **identical**: `&claims[..n]` is the whole slice and `hidden` is `n - n == 0`,
+which is exactly what the `_` arm returns. No assertion can distinguish them because there is
+nothing to distinguish.
+
+`CLAUDE.md` says to check whether the *mutation* was mistargeted before concluding the test is
+weak. This is that case, and `delivery::listing`'s `msgs.len() > n` has the same equivalence for
+the same reason. Recorded so the next round does not spend an afternoon on it.
+
+### `attach.rs`'s one timeout is a non-termination mutant, not a gap
+
+`read`'s loop ends on `if n == 0 { break }`. Mutated to `!=`, the loop never terminates — a file
+at EOF returns 0 forever and the break is unreachable. It is reported TIMEOUT rather than CAUGHT,
+and that is a detection: no build of that mutant can pass. `attach.rs` had never had a round before
+this one; it has one now, which is what `check_mutation_coverage.py` was asking for.

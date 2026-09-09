@@ -2,6 +2,11 @@
 
 **Date:** 2026-09-08 · **Tree:** `main` at `d50bc79` (installed binary `abf7bb0`, schema 17) · **Mode:** read-only; nothing in the repository was modified.
 
+> **A dated record, not a live defect list.** Most of the P0 and P1 findings below were fixed on
+> 2026-09-09 in `8b3f528..b8b92d8` (D144–D149). Read `AUDIT-IMPLEMENTATION-PLAN.md`'s status table
+> for what landed, what was dropped after failing to reproduce, and what is still open. The
+> numbers here are as measured on 2026-09-08 and are not re-measured.
+
 ## How this was produced, and what is validated
 
 - **Code:** every source module was read (34,253 lines of Rust, 8,088 lines of tests), plus `DECISIONS.md` headings and the decisions that govern each recommendation (D5, D24, D27, D83, D93, D104, D126, D130, D137, D141–D143), `DESIGN.md`, `RESEARCH.md`, `VENDOR-COMPATIBILITY.md`, `OPEN-QUESTIONS.md`, CI, release and gate scripts.

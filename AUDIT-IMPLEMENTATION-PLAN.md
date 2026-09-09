@@ -4,14 +4,32 @@ Derived from the read-only audit of `main` at `d50bc79` (installed binary `abf7b
 Report: <https://claude.ai/code/artifact/a956faed-9b85-4939-a6d7-e1a8e784ecad>, with the markdown
 source beside this file as `AUDIT-REPORT-2026-09-08.md`.
 
-**Status: proposed, nothing implemented.** Every task below is written so it can be executed and
-verified independently. Nothing here contradicts a settled decision; where a task changes
-documented behaviour it says which decision record it owes.
+**Status: mostly executed, 2026-09-09, in `8b3f528..b8b92d8`.** This section is the only part of
+the document that has been updated since it was written; every task below still reads as it was
+proposed, so the plan and its outcome can be compared. Where execution departed from a task, the
+decision record says why.
 
-> **Untracked, and deliberately not in `docs/`.** `tools/check_docs.py` requires every
-> `docs/*.md` to be reachable from the README index by a literal `](docs/NAME.md)` link, so a file
-> dropped there fails the pre-commit gate for every peer until the README is edited. If this
-> should become a tracked document, move it and add the index line in the same commit.
+| task | outcome |
+|---|---|
+| 1 containment · 2 SIGPIPE · 3 install | **landed**, D144 / D145. Task 1's refusal applies to a name and a *declared* path only — not to intents, which broke the one binary-level test of intent containment. |
+| 4 attach streaming · 5 `BadArgument` · 6 doc drift | **landed.** `--body-file` is bounded by `4 × MAX_BODY` bytes, the only refusal a byte count soundly supports. |
+| 7 inbox unread-first · 9 recall miss | **landed**, D146. |
+| 8 claims | **partly.** The listing collapses lapsed rows (D147); the *selection* is untouched, because filtering it moved `--json` and contradicted D13. The duplicate-intent half was **dropped**: its 4.6 KB measurement did not reproduce. |
+| 10 memory decision | **landed** as D148, plus the reach instrument it needed to be evaluable. |
+| 11 Codex manifest | **blocked.** Codex is not installed, and D111 forbids writing a manifest from documentation. |
+| 12 `crossSessionInbound` | **landed**, D149. |
+| 13 `amb mute` / schema 18 | **not started.** A machine-wide migration; needs coordination, not a unilateral commit. |
+| 14–20 Phase G | **open.** |
+
+Two defects the audit did not find were found by executing it: a hook whose stdout reader had
+gone away exited 101 (violating D9, independently of task 2), and `find_unread_fields.py` was
+counting a third of `claims.rs` as test code.
+
+> **Deliberately not in `docs/`.** `tools/check_docs.py` requires every `docs/*.md` to be
+> reachable from the README index by a literal `](docs/NAME.md)` link, so a file dropped there
+> fails the pre-commit gate for every peer until the README is edited. It was untracked until
+> 2026-09-09, when it was committed at the user's request; if it should move into `docs/`, add
+> the index line in the same commit.
 
 ---
 
