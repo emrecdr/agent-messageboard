@@ -419,7 +419,7 @@ pub const PRUNE_AT_BYTES: u64 = 50 * 1024 * 1024;
 ///
 /// Equal to `MIGRATIONS.len()`, asserted by a test rather than computed, so that bumping one
 /// without the other is caught rather than silently accepted.
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// Migrations, applied in order from whatever version the board is already at.
 ///
@@ -884,6 +884,38 @@ const MIGRATIONS: &[&str] = &[
     // nothing the existing selectivity does not already provide (contrast D140, whose `supersedes`
     // lookup ran once per candidate row on the hot path).
     "ALTER TABLE messages ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0;",
+    // 17 -> 18 · `reads` records which lane delivered, so the two delivery lanes D143 created can
+    // be told apart. Until this, they could not be — by anything.
+    //
+    // **The asymmetry that gives the game away is inside this same tool.** `note_events` is
+    // `PRIMARY KEY (session, kind, scope, slug, event)` — `event` is *in the key* — which is the
+    // only reason `doctor` prints `inject:session` and `inject:file` as separate rows (D42).
+    // `reads` is `PRIMARY KEY (msg_id, agent)` with one timestamp, so `deliver` was one row over
+    // both lanes. Two ledgers in one binary, answering opposite questions, and the difference is
+    // one column. CLAUDE.md says to read the DDL of the table a count came from; the same
+    // instruction turns out to apply to a *freshness* row.
+    //
+    // **What it was costing, measured before the change.** Since D143 shipped (2026-09-08
+    // 14:07:31) the real board carried 47 messages, of which 3 were urgent — 6.4%. `undelivered`
+    // filters `urgent_only`, so 44 of those 47 could never enter the mid-turn lane at all, and
+    // `max(delivered_at)` was ~94% Stop-sweep traffic. Kill mid-turn delivery outright and that
+    // maximum does not move: `doctor` printed `ok deliver` over a dead urgency feature. D91's
+    // shape — a verdict read off a surface carrying almost none of the signal it claims to watch
+    // — composed with D89, a miss and an absence printing the same sentence.
+    //
+    // **No `DEFAULT`, and NULL is the honest value for every existing row.** None of them
+    // recorded which lane delivered, and there is no way to recover it: both lanes went through
+    // one `mark_delivered_all` with no lane argument. Backfilling `'sweep'` would be true of
+    // roughly 94% of them and would be D95's shape — a fact authored by a migration — on the one
+    // ledger whose whole purpose is now to distinguish the two. `doctor` reads NULL as
+    // "predates the ledger" rather than as a lane (contrast D143's `DEFAULT 0`, where every
+    // existing message was non-urgent *by definition* and the stamp stated what was already true).
+    //
+    // **No index, deliberately.** The only reader is `doctor`, once per invocation, by a person.
+    // `reads` holds 976 delivered rows on the busiest board this project has, and a scan of that
+    // costs nothing a human notices. Contrast D140, whose `supersedes` lookup ran once per
+    // candidate row on the `PostToolUse` path and could not have gone unindexed.
+    "ALTER TABLE reads ADD COLUMN lane TEXT;",
 ];
 
 /// Bring the board up to [`SCHEMA_VERSION`], or explain why it cannot be.
@@ -1735,6 +1767,12 @@ mod tests {
              -- table that predates 8, so replaying 8->9 would hit `duplicate column name` without
              -- this. No index to drop first — D143 deliberately added none.
              ALTER TABLE messages DROP COLUMN urgent;
+             -- The lane ledger (17 -> 18), and the third instance of the rule above — the first
+             -- on a table other than `messages`, which is what shows the rule was about
+             -- *pre-8 tables* rather than about that one. `reads` is pre-8; the column is not.
+             -- This failed here first, before any assertion in either affected test could run,
+             -- which is the fixture doing exactly what its comment promises.
+             ALTER TABLE reads DROP COLUMN lane;
              DROP TABLE notes;
              DROP TABLE IF EXISTS note_paths;
              DROP TABLE IF EXISTS note_links;

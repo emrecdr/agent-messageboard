@@ -1061,6 +1061,60 @@ pub fn mark_read(conn: &Connection, me: &Identity, msg_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Which delivery lane put a message in front of an agent.
+///
+/// **Recorded because D143 split delivery in two and the ledger could not tell them apart.**
+/// `reads` is `PRIMARY KEY (msg_id, agent)` carrying one timestamp, so every hook's delivery
+/// looked identical in it. `note_events` carries `event` *in its key*, which is the only reason
+/// `doctor` prints `inject:session` and `inject:file` separately (D42) while delivery was one
+/// row. Same tool, two ledgers, opposite answers, and the whole difference is one column.
+///
+/// **The value is the selector that ran, never the hook event that ran it.** [`envelope`] needs
+/// the vendor's own spelling — `PostToolUse` under Claude Code, `AfterTool` under Gemini CLI —
+/// so storing the event name would make the ledger vendor-specific, and a `doctor` looking for
+/// `PostToolUse` would report a healthy Gemini board as a dead lane. That is D89's shape
+/// arriving *through the fix for D89*, so a lane is named after what it selects (D111).
+///
+/// [`envelope`]: crate::delivery::envelope
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    /// [`deliverable`] — the full sweep, at a session's start and at every turn boundary.
+    ///
+    /// **One lane and not two.** `SessionStart` and `turn_end` both call [`deliverable`], so
+    /// they have identical eligibility and differ only in how the block is rendered. D143 split
+    /// the *other* axis, and a row per hook event would print two counters that can never
+    /// disagree — the padding D51 and M23 both warn about.
+    Sweep,
+    /// [`undelivered`] — urgent-only, mid-turn, at most one offer per message (D143).
+    Urgent,
+}
+
+impl Lane {
+    /// Every lane, so a reader enumerates rather than guessing at spellings.
+    ///
+    /// The same residual `delivery::UNTRUSTED` and `COMMAND_PRIMERS` name: a lane added without
+    /// being listed here is silently unreported. Enumeration is still preferred, because the
+    /// alternative is a `doctor` that derives row names from whatever strings happen to be in
+    /// the table — which reports a lane that has never fired by simply not printing it.
+    pub const ALL: [Lane; 2] = [Lane::Sweep, Lane::Urgent];
+
+    /// The value stored in `reads.lane`. **Stable — it is on disk on every board.**
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Lane::Sweep => "sweep",
+            Lane::Urgent => "urgent",
+        }
+    }
+
+    /// The `doctor` row this lane reports under.
+    pub fn check_name(self) -> &'static str {
+        match self {
+            Lane::Sweep => "deliver:sweep",
+            Lane::Urgent => "deliver:urgent",
+        }
+    }
+}
+
 /// Record that a batch of messages was placed in front of an agent, in one transaction.
 ///
 /// **Separate from [`mark_read`] on purpose: we can observe that we injected something; we cannot
@@ -1084,7 +1138,12 @@ pub fn mark_read(conn: &Connection, me: &Identity, msg_id: i64) -> Result<()> {
 /// Takes ids rather than messages **so the caller must name what it actually showed.** Handed a
 /// `&[Message]`, the obvious argument is the set that was selected, which is not the set that was
 /// rendered once [`crate::delivery::MAX_RENDERED`] applies (D33).
-pub fn mark_delivered_all(conn: &mut Connection, me: &Identity, ids: &[i64]) -> Result<()> {
+pub fn mark_delivered_all(
+    conn: &mut Connection,
+    me: &Identity,
+    ids: &[i64],
+    lane: Lane,
+) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -1095,14 +1154,22 @@ pub fn mark_delivered_all(conn: &mut Connection, me: &Identity, ids: &[i64]) -> 
     {
         let mut stmt = tx
             .prepare(
-                "INSERT INTO reads (msg_id, agent, delivered_at, attempts) VALUES (?1, ?2, ?3, 1)
+                // `lane` is COALESCEd exactly as `delivered_at` is, and the two have to agree:
+                // together they describe *one* event — the first time this message reached this
+                // agent. Stamping the latest lane beside the earliest timestamp would produce a
+                // row asserting that lane X delivered at time Y when neither came from the same
+                // delivery. The urgent lane only ever selects mail offered zero times, so where
+                // it fires it is always the first, and COALESCE keeps it.
+                "INSERT INTO reads (msg_id, agent, delivered_at, attempts, lane)
+                 VALUES (?1, ?2, ?3, 1, ?4)
                  ON CONFLICT(msg_id, agent) DO UPDATE SET
                    delivered_at = COALESCE(reads.delivered_at, ?3),
-                   attempts     = reads.attempts + 1",
+                   attempts     = reads.attempts + 1,
+                   lane         = COALESCE(reads.lane, ?4)",
             )
             .map_err(sql("preparing the delivery record"))?;
         for id in ids {
-            stmt.execute(params![id, me.id, at])
+            stmt.execute(params![id, me.id, at, lane.as_str()])
                 .map_err(sql("recording the delivery"))?;
         }
     }
@@ -1378,7 +1445,11 @@ pub fn watch(
             // Every id, not a capped subset: `watch` hands its whole result to the caller, so
             // here the offered set and the returned set really are the same one.
             let ids: Vec<i64> = found.iter().map(|m| m.id).collect();
-            mark_delivered_all(conn, me, &ids)?;
+            // `Lane::Sweep`, because the lane is the *selector* and this loop calls
+            // `deliverable` — the same eligibility `SessionStart` and `turn_end` use. `watch` is
+            // not a hook at all, so there is no event here to have named instead, which is the
+            // clearest argument available for keying the ledger on the selector.
+            mark_delivered_all(conn, me, &ids, Lane::Sweep)?;
             return Ok(found);
         }
         if start.elapsed() >= timeout {
@@ -1532,7 +1603,7 @@ mod tests {
         // First delivery offers it.
         let first = deliverable(&conn, &carol).expect("deliverable");
         assert_eq!(first.len(), 1, "the first turn must learn it exists");
-        mark_delivered_all(&mut conn, &carol, &[id]).expect("record");
+        mark_delivered_all(&mut conn, &carol, &[id], Lane::Sweep).expect("record");
 
         // Every turn after that: silence on the delivery path.
         for turn in 2..=5 {
@@ -1572,7 +1643,7 @@ mod tests {
             },
         )
         .expect("send");
-        mark_delivered_all(&mut conn, &carol, &[direct]).expect("record");
+        mark_delivered_all(&mut conn, &carol, &[direct], Lane::Sweep).expect("record");
         let after = deliverable(&conn, &carol).expect("deliverable");
         assert!(
             after.iter().any(|m| m.id == direct),
@@ -2443,7 +2514,7 @@ mod tests {
             vec![id],
             "new mail must reach the mid-turn lane at least once"
         );
-        mark_delivered_all(&mut conn, &bob, &[id]).expect("record the offer");
+        mark_delivered_all(&mut conn, &bob, &[id], Lane::Sweep).expect("record the offer");
         assert!(
             undelivered(&conn, &bob).expect("second pass").is_empty(),
             "offered once is offered enough: the hook fires after every tool call"
@@ -3056,6 +3127,81 @@ mod tests {
             plain.len(),
             4,
             "and it is not the empty set agreeing with itself"
+        );
+    }
+
+    /// The ledger keeps the lane that delivered *first*, and a later offer does not rewrite it.
+    ///
+    /// **`lane` and `delivered_at` are COALESCEd by the same rule because together they describe
+    /// one event** — the first time this message reached this agent. Stamping the latest lane
+    /// beside the earliest timestamp would produce a row asserting that lane X delivered at time
+    /// Y when neither came from the same delivery, and `doctor` reads exactly that pair.
+    ///
+    /// The second half is the guard: `attempts` *does* rise, so this is not a row frozen on
+    /// first write. Without it, replacing both COALESCEs with a plain assignment and freezing the
+    /// whole row would look identical from the lane's side alone.
+    #[test]
+    fn the_ledger_keeps_the_lane_that_delivered_first() {
+        let (_d, mut conn, alice, bob, _carol) = board();
+        let id = send_urgent_to(
+            &mut conn,
+            &alice,
+            &Address::Agent {
+                name: "bob".into(),
+                project: None,
+            },
+            "hi",
+        );
+
+        mark_delivered_all(&mut conn, &bob, &[id], Lane::Urgent).expect("mid-turn delivery");
+        let row = |c: &Connection| -> (Option<String>, i64) {
+            c.query_row(
+                "SELECT lane, attempts FROM reads WHERE msg_id = ?1 AND agent = ?2",
+                params![id, bob.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("the delivery row")
+        };
+        assert_eq!(
+            row(&conn),
+            (Some("urgent".to_string()), 1),
+            "the mid-turn lane records itself by name, or `doctor` cannot see it at all"
+        );
+
+        // The Stop sweep offers the same message again.
+        mark_delivered_all(&mut conn, &bob, &[id], Lane::Sweep).expect("a later sweep offer");
+        let (lane, attempts) = row(&conn);
+        assert_eq!(
+            lane.as_deref(),
+            Some("urgent"),
+            "a later offer must not rewrite which lane got there first — the row's timestamp is \
+             the first delivery's, so its lane has to be too"
+        );
+        assert_eq!(
+            attempts, 2,
+            "...while the offer count is per offer and does rise, which is what proves the row \
+             is being updated rather than merely left alone"
+        );
+
+        // And the two lanes are separable by exactly the query `doctor` runs.
+        let urgent_max: Option<f64> = conn
+            .query_row(
+                "SELECT max(delivered_at) FROM reads WHERE lane = ?1",
+                [Lane::Urgent.as_str()],
+                |r| r.get(0),
+            )
+            .expect("the urgent lane query");
+        let sweep_max: Option<f64> = conn
+            .query_row(
+                "SELECT max(delivered_at) FROM reads WHERE lane = ?1",
+                [Lane::Sweep.as_str()],
+                |r| r.get(0),
+            )
+            .expect("the sweep lane query");
+        assert!(
+            urgent_max.is_some() && sweep_max.is_none(),
+            "one delivery, one lane: the whole point is that the other lane stays silent \
+             (urgent={urgent_max:?}, sweep={sweep_max:?})"
         );
     }
 }

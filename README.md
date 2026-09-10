@@ -105,7 +105,7 @@ would run everywhere and report nothing.
 ```bash
 curl -LsSf https://github.com/emrecdr/agent-messageboard/releases/latest/download/amb-installer.sh | sh
 gh attestation verify "$(command -v amb)" --repo emrecdr/agent-messageboard   # optional, and cheap
-amb --version                        # amb 0.2.2 (abf7bb0 2026-09-08, schema 17, sqlite 3.53.2)
+amb --version                        # amb 0.2.2 (abf7bb0 2026-09-08, schema 18, sqlite 3.53.2)
 ```
 
 **Building from source instead?** Use `./tools/install.sh`, never `cargo install`. SQLite is
@@ -860,7 +860,7 @@ thing that checks the one failure this project has hit most often.
 $ amb doctor
 BAD   binary          the PostToolUse hook runs /Users/you/.local/bin/amb
          which reports  0.1.0 (f9f79f9 2026-08-31, schema 12, sqlite 3.53.2)
-         but this build is  0.2.0 (16d672b 2026-09-01, schema 17, sqlite 3.53.2)
+         but this build is  0.2.0 (16d672b 2026-09-01, schema 18, sqlite 3.53.2)
          Manual commands work and every hook is stale. Run tools/install.sh
          from the amb checkout — or by hand: rm /Users/you/.local/bin/amb && cp "$(command -v amb)" /Users/you/.local/bin/amb
          (rm first: an in-place cp onto a cached signature leaves macOS killing the copy)
@@ -1013,7 +1013,7 @@ stays in `main.rs` is sequencing and printing, which is what the shell is for.
 
 ```
 $ amb --version
-amb 0.2.0 (16d672b 2026-09-01, schema 17, sqlite 3.53.2)
+amb 0.2.0 (16d672b 2026-09-01, schema 18, sqlite 3.53.2)
 ```
 
 The release, the commit it was built from, and the schema it expects — so a binary can be

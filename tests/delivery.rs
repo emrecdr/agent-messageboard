@@ -426,7 +426,7 @@ fn a_message_stops_being_offered_after_enough_unacknowledged_attempts() {
             1,
             "still worth offering"
         );
-        messages::mark_delivered_all(&mut c, &bob, &[id]).expect("offer it");
+        messages::mark_delivered_all(&mut c, &bob, &[id], messages::Lane::Sweep).expect("offer it");
     }
 
     assert!(
@@ -458,7 +458,8 @@ fn one_agent_ignoring_a_broadcast_does_not_silence_it_for_everyone() {
     let id = send_to(&mut c, &alice, "@", "for the room");
 
     for _ in 0..messages::MAX_OFFERS * 3 {
-        messages::mark_delivered_all(&mut c, &bob, &[id]).expect("bob is offered it repeatedly");
+        messages::mark_delivered_all(&mut c, &bob, &[id], messages::Lane::Sweep)
+            .expect("bob is offered it repeatedly");
     }
 
     assert!(

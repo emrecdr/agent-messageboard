@@ -1085,7 +1085,8 @@ fn reply_takes_a_body_from_a_file_and_from_stdin() {
     );
 }
 
-/// **`doctor` watches whether mail is actually being delivered, not only whether hooks exist.**
+/// **`doctor` watches whether mail is actually being delivered, not only whether hooks exist —
+/// and since D143 that means *per lane*.**
 ///
 /// Both memory lanes had a freshness row and the delivery lane — the thing `amb` is for — had
 /// none. `build_check` answers three of the four conditions `freshness_check`'s own docstring
@@ -1094,55 +1095,86 @@ fn reply_takes_a_body_from_a_file_and_from_stdin() {
 /// `freshness_check`, which is pure and well tested: it was the **wiring**, and a library test
 /// cannot see a row that is never pushed (M20's rule — count the layers, suspect the outermost).
 ///
+/// **The last block is the one the merged row could not have carried.** One `max(delivered_at)`
+/// over both lanes reported a board whose sweep had just fired and whose mid-turn lane had never
+/// fired at all as a single healthy `deliver`. Asserting that the two rows *disagree on the same
+/// board at the same instant* is what makes the split testable rather than cosmetic; revert
+/// `reads.lane` and there is no second row to disagree.
+///
 /// A truth table rather than a needle list. The `delivered` row is what proves the premise of the
 /// `never` row: if the check stopped being emitted at all, an assertion that it merely lacks a
 /// timestamp would still pass, which is the absence-only trap this project keeps finding.
 #[test]
-fn doctor_reports_whether_the_delivery_lane_has_actually_fired() {
+fn doctor_reports_each_delivery_lane_separately() {
     let b = Board::new();
     b.run("uuid-a", &["register", "--name", "alice"]);
     b.run("uuid-b", &["register", "--name", "bob"]);
 
-    // Nothing delivered yet: the row must exist and must say so rather than being absent.
-    let never = b.run("uuid-b", &["doctor"]);
-    let never_row = never
-        .lines()
-        .find(|l| l.contains("deliver "))
-        .unwrap_or_else(|| panic!("no `deliver` row at all: {never}"));
-    assert!(
-        never_row.contains("not installed"),
-        "with no hooks installed the row must say so: {never_row}"
-    );
-    // **Exactly one of the two messages, not either.** The `||` that stood here accepted both, so
-    // it also accepted `delivery_installed = entries.is_empty()` — the inverted flag — which
-    // mutation found surviving. This board installs no hooks, so "not installed" is the only
-    // correct answer, and excluding the other wording is what makes the flag's polarity testable.
-    assert!(
-        !never_row.contains("no event has ever been recorded"),
-        "that wording belongs to an INSTALLED lane that has not fired: {never_row}"
-    );
+    let row = |out: &str, name: &str| -> String {
+        out.lines()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("no `{name}` row at all: {out}"))
+            .to_string()
+    };
 
-    // Now actually deliver something — through the *hook*, which is the only thing that stamps
-    // `delivered_at`. That distinction is the row's whole meaning and was worth learning here:
-    // `amb inbox` at a terminal reads mail and records nothing, because the question is not "did
-    // someone look" but "was mail put in front of a session" (D9's push, D14's ledger). A test
-    // that used `inbox` passed the wrong evidence to the right assertion.
+    // Nothing delivered yet: **both** rows must exist and must say so rather than being absent.
+    let never = b.run("uuid-b", &["doctor"]);
+    for lane in ["deliver:sweep", "deliver:urgent"] {
+        let r = row(&never, lane);
+        assert!(
+            r.contains("not installed"),
+            "with no hooks installed {lane} must say so: {r}"
+        );
+        // **Exactly one of the two messages, not either.** The `||` that stood here accepted
+        // both, so it also accepted the inverted install flag — which mutation found surviving.
+        assert!(
+            !r.contains("no event has ever been recorded"),
+            "that wording belongs to an INSTALLED lane that has not fired: {r}"
+        );
+    }
+
+    // Deliver a NORMAL message through the SessionStart hook — the sweep lane, and the only
+    // thing that stamps `delivered_at`. That distinction is the row's whole meaning and was
+    // worth learning here: `amb inbox` at a terminal reads mail and records nothing, because the
+    // question is not "did someone look" but "was mail put in front of a session" (D9's push,
+    // D14's ledger). A test that used `inbox` passed the wrong evidence to the right assertion.
     b.run("uuid-a", &["send", "bob", "--subject", "s", "--body", "b"]);
     let (code, _) = b.hook("uuid-b", "turn", r#"{"hook_event_name":"SessionStart"}"#);
     assert_eq!(code, 0, "the delivery hook always exits 0 (D9)");
 
     let after = b.run("uuid-b", &["doctor"]);
-    let row = after
-        .lines()
-        .find(|l| l.contains("deliver "))
-        .unwrap_or_else(|| panic!("no `deliver` row after delivery: {after}"));
+    let sweep = row(&after, "deliver:sweep");
     assert!(
-        row.contains("last event"),
-        "a lane that just fired must report its age: {row}"
+        sweep.contains("last event"),
+        "a lane that just fired must report its age: {sweep}"
     );
     assert!(
-        row.contains("minute(s) ago"),
-        "and the age must be fresh, not a stale unit: {row}"
+        sweep.contains("minute(s) ago"),
+        "and the age must be fresh, not a stale unit: {sweep}"
+    );
+    // The same board, the same instant, and the other lane has not fired. This is the assertion
+    // that did not exist before schema 18 — and the one a revert makes impossible to write.
+    let idle = row(&after, "deliver:urgent");
+    assert!(
+        !idle.contains("last event"),
+        "a normal message must not credit the mid-turn lane: {idle}"
+    );
+
+    // Now urgent mail through the mid-turn hook, and the second row moves on its own.
+    b.run(
+        "uuid-a",
+        &["send", "bob", "--subject", "u", "--body", "b", "--urgent"],
+    );
+    let post = r#"{"hook_event_name":"PostToolUse","tool_name":"Edit","tool_input":{"file_path":"/x.rs"}}"#;
+    let (code, mid) = b.hook("uuid-b", "turn", post);
+    assert_eq!(code, 0, "a hook must always succeed (D9)");
+    assert!(mid.contains('u'), "the urgent subject was injected: {mid}");
+
+    let live = b.run("uuid-b", &["doctor"]);
+    let fired = row(&live, "deliver:urgent");
+    assert!(
+        fired.contains("last event") && fired.contains("minute(s) ago"),
+        "the mid-turn lane records its own delivery, distinctly: {fired}"
     );
 }
 

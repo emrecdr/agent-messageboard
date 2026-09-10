@@ -1653,7 +1653,7 @@ fn hook_deliver(mode: &str, input: &serde_json::Value) -> Result<(), Error> {
         );
     }
 
-    emit(&mut conn, &me, event, &rendered)
+    emit(&mut conn, &me, event, messages::Lane::Sweep, &rendered)
 }
 
 /// Inject a block of context, recording that the mail in it was offered.
@@ -1662,13 +1662,20 @@ fn hook_deliver(mode: &str, input: &serde_json::Value) -> Result<(), Error> {
 /// exactly here, and this is where D9's "record the offer, never a read" lives on the hook side.
 /// Keeping it in one place is the point — when it was written out at both call sites, the two
 /// copies had to be kept in step by hand.
+///
+/// **That agreement was also why nothing could tell the two apart, so the lane is now an
+/// argument** (D143 split the paths; the ledger did not follow). It is passed rather than derived
+/// from `event` because `event` carries the *vendor's* spelling — `envelope` needs it to name the
+/// hook back to the runtime — and a lane named `AfterTool` on a Gemini board would be invisible
+/// to a `doctor` looking for `PostToolUse`. `messages::Lane` names the selector instead.
 fn emit(
     conn: &mut rusqlite::Connection,
     me: &identity::Identity,
     event: &str,
+    lane: messages::Lane,
     rendered: &delivery::Rendered,
 ) -> Result<(), Error> {
-    messages::mark_delivered_all(conn, me, &rendered.shown)?;
+    messages::mark_delivered_all(conn, me, &rendered.shown, lane)?;
     // The same discipline for conflicts, against the set that was rendered rather than the set
     // that was selected (D33, D44). Without this the Stop sweep re-injects an identical warning
     // at every turn boundary until a four-hour lease runs out, for a session that has ended.
@@ -1717,7 +1724,7 @@ fn post_tool_use(
     else {
         return Ok(());
     };
-    emit(conn, me, event, &rendered)
+    emit(conn, me, event, messages::Lane::Urgent, &rendered)
 }
 
 /// Record a claim from an edit the agent just performed, and report what it collided with.

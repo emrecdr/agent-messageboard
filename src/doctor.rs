@@ -381,6 +381,74 @@ pub fn freshness_check(name: &'static str, last: Option<f64>, now: f64, installe
     }
 }
 
+/// One delivery lane's freshness row.
+///
+/// **`freshness_check` alone would reintroduce the defect this row exists to remove.** Its
+/// "no event has ever been recorded — either it has not fired yet or it is not firing" is honest
+/// for a lane that is *always* eligible: every session starts and every turn ends, so silence
+/// there really is suspicious. The mid-turn lane is eligible only when someone sends `--urgent`,
+/// and 3 of 47 messages did in the two days after D143. Printing the same sentence over a board
+/// nobody has ever sent urgent mail to would be D91's zero by construction — the reading this
+/// whole change exists to remove — arriving through its own fix. Publishing the population
+/// beside the number is D148's remedy, applied to the instrument that motivated it.
+///
+/// Five outcomes, each its own sentence, where there used to be one row over both lanes. The
+/// argument list is long because every one of them is a *different truth*, and collapsing any
+/// two is the failure being repaired.
+pub fn lane_check(
+    lane: crate::messages::Lane,
+    last: Option<f64>,
+    now: f64,
+    installed: bool,
+    pre_ledger: i64,
+    urgent_sent: i64,
+) -> Check {
+    use crate::messages::Lane;
+    let name = lane.check_name();
+    // Not installed, or it has demonstrably fired: `freshness_check` already says both well.
+    if !installed || last.is_some() {
+        return freshness_check(name, last, now, installed);
+    }
+    // Installed, and nothing is attributed to this lane. Three different reasons, and before
+    // schema 18 every one of them printed the same row.
+    if pre_ledger > 0 {
+        return Check::new(
+            name,
+            Health::Ok,
+            format!(
+                "installed; nothing attributed to this lane yet — {pre_ledger} earlier \
+                 delivery(s) predate the lane ledger (schema 18) and belong to neither"
+            ),
+        );
+    }
+    match lane {
+        // A board nobody has sent urgent mail to. The lane cannot have fired, and saying so is
+        // not the same as saying it is broken (D91).
+        Lane::Urgent if urgent_sent == 0 => Check::new(
+            name,
+            Health::Ok,
+            "installed; no urgent mail has ever been sent here, so nothing could have fired it \
+             — zero by construction, not a verdict",
+        ),
+        // Urgent mail exists and none of it is recorded as arriving mid-turn. **Warn, not Bad,
+        // and the second clause is a real alternative rather than hedging**: `undelivered` only
+        // offers mail that has been offered zero times, so a session whose turn ended before its
+        // next tool call had its urgent mail taken legitimately by the sweep. Nothing records
+        // whether the mid-turn lane ever had the opportunity, so this row reports a suspicion
+        // with its confound named, which is the most an honest instrument can do here.
+        Lane::Urgent => Check::new(
+            name,
+            Health::Warn,
+            format!(
+                "installed, and {urgent_sent} urgent message(s) exist, but none is recorded as \
+                 delivered mid-turn — either the lane is not firing, or the turn boundary \
+                 reached them first"
+            ),
+        ),
+        Lane::Sweep => freshness_check(name, last, now, installed),
+    }
+}
+
 /// Is the board somewhere SQLite can actually be trusted?
 ///
 /// Reuses [`db::guard_location`] rather than re-deriving the rule, so `doctor` cannot disagree
@@ -673,10 +741,16 @@ fn board_bytes(path: &std::path::Path) -> u64 {
 pub fn gather(now: f64, board: Option<&Path>) -> Report {
     let mut checks = Vec::new();
     let running = version::banner();
-    // Set from the delivery hooks found below, and read by the `deliver` freshness row further
-    // down — `false` means "no delivery hook is installed", which is what `freshness_check`
-    // needs to tell "not firing" apart from "nothing to fire".
-    let mut delivery_installed = false;
+    // Set from the delivery hooks found below, and read by the per-lane freshness rows further
+    // down — an event absent from this list means that lane's hook is not installed, which is
+    // what `freshness_check` needs to tell "not firing" apart from "nothing to fire".
+    //
+    // **The event names, not the `bool` that used to stand here.** A board with `turn_end`
+    // installed and `tool_post` missing has a working sweep and no mid-turn lane at all; one
+    // shared flag reported that as both lanes healthy, which is the merge this change exists to
+    // undo. The `bool` had exactly one reader and it is now this vector — leaving it beside its
+    // replacement would have been the write-only field D23, D39 and D45 all record.
+    let mut delivery_events: Vec<String> = Vec::new();
 
     // --- the binaries the hooks invoke -------------------------------------------------
     // **The host vendor, not Claude Code, and the constant that used to sit here made this the
@@ -716,7 +790,7 @@ pub fn gather(now: f64, board: Option<&Path>) -> Report {
                     HookBinary { event, exe, banner }
                 })
                 .collect();
-            delivery_installed = !entries.is_empty();
+            delivery_events = entries.iter().map(|e| e.event.clone()).collect();
             checks.push(build_check(running, &entries));
 
             // Every scope the platform merges, not just this one: D77's duplicate spanned
@@ -822,30 +896,79 @@ pub fn gather(now: f64, board: Option<&Path>) -> Report {
     // only of memory. Mail is what this tool is for, so the lane most worth watching was the one
     // nothing watched.
     //
-    // `reads.delivered_at` is the ledger: `mark_delivered` stamps it per recipient when mail is
-    // put in front of a session, so `max()` is the last moment delivery demonstrably worked. No
-    // schema change and no new counter — D89's lesson is that an instrument invented for a
-    // question tends to answer a different one, and this row reads the record the delivery path
-    // already keeps.
-    // The `installed` argument is `delivery_installed || last.is_some()`, and the disjunction is
-    // the point. Hooks are one way mail is delivered; `amb inbox` at a terminal is another, and it
-    // stamps the same column. Passing the hook state alone made the row answer "not installed, so
-    // nothing can arrive" over a board where delivery had demonstrably just happened — a sentence
-    // contradicted by the very timestamp the row was reading. An instrument that reports a
-    // mechanism as impossible while holding its output is this project's own catalogued failure,
-    // and this one was caught by the e2e test rather than by the argument, which is the order that
-    // keeps happening.
+    // `reads.delivered_at` is the ledger: `mark_delivered_all` stamps it per recipient when mail
+    // is put in front of a session, so `max()` is the last moment delivery demonstrably worked.
+    //
+    // **"No schema change and no new counter" stood here and was the defect.** It was true and
+    // well-argued when written — D89's lesson is that an instrument invented for a question tends
+    // to answer a different one, so reusing the record the delivery path already keeps was the
+    // conservative choice. Then D143 split that path in two and the ledger did not follow. One
+    // `max()` over both lanes meant the mid-turn lane could die outright without moving the
+    // number: since D143 shipped, 3 of 47 messages were urgent, so ~94% of what this row watched
+    // could only ever have come from the sweep. A comment that argues for the design you have is
+    // the hardest kind to disbelieve, and this one outlived the design it was arguing for.
+    //
+    // The `installed` argument is `installed || last.is_some()` per lane, and the disjunction is
+    // the point. Hooks are one way mail is delivered; `amb watch` under a Monitor tool is another
+    // (D9's `monitor` mode), and it stamps the same column through the same function. Passing the
+    // hook state alone made the row answer "not installed, so nothing can arrive" over a board
+    // where delivery had demonstrably just happened — a sentence contradicted by the very
+    // timestamp the row was reading. An instrument that reports a mechanism as impossible while
+    // holding its output is this project's own catalogued failure, and this one was caught by the
+    // e2e test rather than by the argument, which is the order that keeps happening.
+    //
+    // **This comment named `amb inbox` as that second writer until schema 18, and it never was
+    // one.** `inbox` takes `&Connection`; stamping requires `&mut`, so the claim was refutable
+    // from the signature. The substance held — a non-hook path does stamp the column — which is
+    // exactly why nobody checked which one.
     if let Some(c) = conn.as_ref() {
-        let last: Option<f64> = c
-            .query_row("SELECT max(delivered_at) FROM reads", [], |r| r.get(0))
-            .ok()
-            .flatten();
-        checks.push(freshness_check(
-            "deliver",
-            last,
-            now,
-            delivery_installed || last.is_some(),
-        ));
+        // Rows written before schema 18 carry no lane and belong to neither. Counting them is
+        // what lets a freshly migrated board say "nothing attributed yet" instead of raising two
+        // warnings about lanes that have been working all along.
+        let pre_ledger: i64 = c
+            .query_row(
+                "SELECT count(*) FROM reads WHERE delivered_at IS NOT NULL AND lane IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        // The population behind the mid-turn row. Without it, "nobody sent urgent mail" and "the
+        // urgent lane is dead" print the same sentence — the D89 failure this change repairs,
+        // reappearing one level up if the number is published without its denominator (D148).
+        let urgent_sent: i64 = c
+            .query_row("SELECT count(*) FROM messages WHERE urgent = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        for lane in crate::messages::Lane::ALL {
+            let last: Option<f64> = c
+                .query_row(
+                    "SELECT max(delivered_at) FROM reads WHERE lane = ?1",
+                    [lane.as_str()],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            // Per lane, against the vendor's own event names (D111). A board with `turn_end`
+            // installed and `tool_post` missing has a working sweep and no mid-turn lane at all;
+            // the single flag that used to be passed here called that both lanes healthy.
+            let installed = match lane {
+                crate::messages::Lane::Sweep => delivery_events
+                    .iter()
+                    .any(|e| e == vendor.events.session_start || e == vendor.events.turn_end),
+                crate::messages::Lane::Urgent => {
+                    delivery_events.iter().any(|e| e == vendor.events.tool_post)
+                }
+            };
+            checks.push(lane_check(
+                lane,
+                last,
+                now,
+                installed || last.is_some(),
+                pre_ledger,
+                urgent_sent,
+            ));
+        }
     }
 
     checks.push(vendors_check(
@@ -1607,5 +1730,156 @@ mod tests {
         assert_eq!(r(Health::Ok).worst(), Health::Ok);
         assert_eq!(r(Health::Warn).worst(), Health::Warn);
         assert_eq!(r(Health::Bad).worst(), Health::Bad);
+    }
+
+    /// Every reason a delivery lane can be silent, as a truth table.
+    ///
+    /// **A truth table and not a needle list, for M27's reason**: most of these outcomes are
+    /// about what a row does *not* say, and an absence-only assertion has an unproven premise —
+    /// if `lane_check` stopped rendering at all, every "must not contain" would still pass. The
+    /// two `last event` rows are the presence rows that prove the function got that far.
+    ///
+    /// The case that matters most is `Urgent` with nothing sent. Printing `freshness_check`'s
+    /// "either it has not fired yet or it is not firing" there would be D91's zero by
+    /// construction arriving *through the fix for D91* — a lane reported as suspect on a board
+    /// that has never given it anything to carry. Its `Ok` is the assertion that stops it.
+    ///
+    /// Named fields rather than a tuple because clippy refused the 7-tuple, and it was right to:
+    /// `(true, None, 0, 0)` is unreadable at the call site and two of those columns are `i64`
+    /// counts that would silently swap.
+    #[test]
+    fn every_reason_a_delivery_lane_can_be_silent_prints_its_own_sentence() {
+        use crate::messages::Lane;
+        struct Case {
+            lane: Lane,
+            installed: bool,
+            last: Option<f64>,
+            pre_ledger: i64,
+            urgent_sent: i64,
+            health: Health,
+            needle: &'static str,
+        }
+        let now = 1_000_000.0;
+        let case = |lane, installed, last, pre_ledger, urgent_sent, health, needle| Case {
+            lane,
+            installed,
+            last,
+            pre_ledger,
+            urgent_sent,
+            health,
+            needle,
+        };
+        let fresh = Some(now - 60.0);
+        let cases = [
+            // Neither lane's hook is installed: nothing can arrive, and that is not a silence.
+            case(
+                Lane::Sweep,
+                false,
+                None,
+                0,
+                0,
+                Health::Warn,
+                "not installed",
+            ),
+            case(
+                Lane::Urgent,
+                false,
+                None,
+                0,
+                3,
+                Health::Warn,
+                "not installed",
+            ),
+            // The presence rows. Without these, every assertion below is vacuous.
+            case(Lane::Sweep, true, fresh, 0, 0, Health::Ok, "last event"),
+            case(Lane::Urgent, true, fresh, 0, 3, Health::Ok, "last event"),
+            // Installed and never fired, on a lane that is always eligible. Genuinely suspect.
+            case(
+                Lane::Sweep,
+                true,
+                None,
+                0,
+                0,
+                Health::Warn,
+                "no event has ever been recorded",
+            ),
+            // A freshly migrated board: deliveries exist but predate the ledger. Not an alarm.
+            case(
+                Lane::Sweep,
+                true,
+                None,
+                7,
+                0,
+                Health::Ok,
+                "predate the lane ledger",
+            ),
+            case(
+                Lane::Urgent,
+                true,
+                None,
+                7,
+                3,
+                Health::Ok,
+                "predate the lane ledger",
+            ),
+            // Nobody has ever sent urgent mail. The lane cannot have fired, and saying it might
+            // be broken would be the exact reading this change exists to remove.
+            case(
+                Lane::Urgent,
+                true,
+                None,
+                0,
+                0,
+                Health::Ok,
+                "zero by construction",
+            ),
+            // Urgent mail exists and none of it is recorded mid-turn. The one real suspicion.
+            case(
+                Lane::Urgent,
+                true,
+                None,
+                0,
+                3,
+                Health::Warn,
+                "3 urgent message(s) exist",
+            ),
+        ];
+        for c in &cases {
+            let got = lane_check(
+                c.lane,
+                c.last,
+                now,
+                c.installed,
+                c.pre_ledger,
+                c.urgent_sent,
+            );
+            assert_eq!(
+                got.name,
+                c.lane.check_name(),
+                "a lane must report under its own row name"
+            );
+            assert_eq!(
+                got.health,
+                c.health,
+                "{} / installed={} / last={:?} / pre={} / urgent={}: {}",
+                c.lane.as_str(),
+                c.installed,
+                c.last,
+                c.pre_ledger,
+                c.urgent_sent,
+                got.detail
+            );
+            assert!(
+                got.detail.contains(c.needle),
+                "expected {:?} in: {}",
+                c.needle,
+                got.detail
+            );
+        }
+        assert_ne!(
+            Lane::Sweep.check_name(),
+            Lane::Urgent.check_name(),
+            "two lanes sharing a row name would re-merge what schema 18 split"
+        );
     }
 }
