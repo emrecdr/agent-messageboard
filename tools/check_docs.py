@@ -82,6 +82,13 @@ def every_command_is_documented():
     for c in subcommands("memory"):
         if f"amb memory {c}" not in table:
             problems.append(f"`amb memory {c}` ships but is absent from the README command reference")
+    # **Name the binary, because "ships" is whatever that binary says.** A reader who cannot see
+    # which `amb` was asked cannot tell a real omission from a build of somebody else's tree.
+    if problems:
+        banner = subprocess.run(
+            [str(BIN), "--version"], capture_output=True, text=True
+        ).stdout.strip()
+        problems.append(f"  ~ \"ships\" was read from {BIN} — {banner or 'no --version output'}")
     return problems
 
 
@@ -418,9 +425,30 @@ def the_gate_and_ci_run_the_same_checks():
     return problems
 
 
+# **Which `amb` answers "what ships" decides what this check can see, and the fallback can answer
+# about a different tree entirely.** This machine shares one cargo target directory, so
+# `ROOT/target/debug/amb` usually does not exist and the hardcoded fallback is the binary built
+# from the working tree — right, for as long as the tree you are checking IS the working tree.
+#
+# It stops being right the moment you verify an *exported* tree, which is the one technique that
+# can check what a selective `git add` actually commits: `git archive` into a scratch dir and
+# build it under a private `CARGO_TARGET_DIR`. `ROOT/target` is still absent there, so this fell
+# through to the shared cache and reported a subcommand that exists only in another session's
+# uncommitted `main.rs` — a drift attributed to a tree that never contained it. Observed
+# 2026-09-10 against an export of `e9003dd`: `amb memory cite` "ships but is absent from the
+# README", from a source tree with no `Cite` variant in it at all.
+#
+# So `CARGO_TARGET_DIR` wins when it is set and holds a binary. Nothing changes for an ordinary
+# run: the variable is unset here, the shared directory comes from cargo's own config, and the
+# fallback still answers. Every problem this function raises now names the binary it asked, so a
+# wrong answer says which binary gave it rather than arriving anonymously.
+import os
+
+_ENV_TARGET = os.environ.get("CARGO_TARGET_DIR")
 BIN = ROOT / "target" / "debug" / "amb"
-if not BIN.exists():
-    import os
+if _ENV_TARGET and (pathlib.Path(_ENV_TARGET).expanduser() / "debug" / "amb").exists():
+    BIN = pathlib.Path(_ENV_TARGET).expanduser() / "debug" / "amb"
+elif not BIN.exists():
     BIN = pathlib.Path(os.path.expanduser("~/.cache/cargo-target/debug/amb"))
 
 
