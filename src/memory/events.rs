@@ -563,11 +563,31 @@ pub fn record_search(
 /// How often recall was reached for, and how often it answered, over one window.
 #[derive(Debug, Clone, Default)]
 pub struct Searches {
-    /// Every search in the window. **Times the cost was paid**, not distinct queries.
+    /// Every *query* in the window. **Times the cost was paid**, not distinct queries.
+    ///
+    /// **Browses are excluded, and they were not always.** A query-less `recall` returns the
+    /// newest rows straight from the index and matches nothing against anything, so it answers
+    /// whenever the vault is non-empty. Measured on the real board 2026-09-11: **49 of the 306
+    /// `integration` rows were devt's availability probe — `recall --json --limit 1` — and all 49
+    /// answered.** A sub-population that cannot miss, sitting inside the numerator of a published
+    /// rate.
+    ///
+    /// [`one_term`](Self::one_term) already said so — *"Browses (0 terms) are excluded — they
+    /// always answer, and folding them in would flatter exactly this number"* — and the exclusion
+    /// was applied to that one field while `ran`, `answered`, `sessions`, `crossed` and
+    /// `by_origin` all kept them. One rule, six readers, one of them guarded: D90's arithmetic,
+    /// where counting the renderers is what finds the hole.
     pub ran: usize,
-    /// Searches that returned at least one note.
+    /// Queries that returned at least one note.
     pub answered: usize,
-    /// Sessions that searched at all — the exposure behind `ran`.
+    /// Query-less `recall` invocations — [`is_browse`]'s population, published rather than hidden.
+    ///
+    /// **Excluded from every rate above and still counted, because the cost is real.** A browse
+    /// spawns a process and reads the index; dropping the row would be a ledger that stops
+    /// writing on one path, which is the failure `origin` exists to prevent (D89). What it may
+    /// not do is sit in a numerator, because it has no query to succeed or fail at.
+    pub browsed: usize,
+    /// Sessions that ran a query — the exposure behind `ran`.
     pub sessions: usize,
     /// Searches that returned at least one note from another repository.
     ///
@@ -653,6 +673,24 @@ impl Searches {
                 self.sessions
             ),
         }
+    }
+
+    /// What the counts above leave out, printed only when something was left out.
+    ///
+    /// **The excluded population named on the page, not merely removed from the arithmetic.**
+    /// Silently dropping 49 of 355 rows would fix the rate and leave a reader unable to tell a
+    /// board nobody browses from one where the exclusion is doing heavy lifting — and the same
+    /// reader is being asked to decide FTS5 off these numbers. D148's precedent is that an
+    /// instrument publishes its own reach rather than quietly improving.
+    pub fn browse_note(&self) -> Option<String> {
+        (self.browsed > 0).then(|| {
+            format!(
+                "  {} query-less browse(s) are excluded from every count above \u{2014} a `recall` \
+                 with no query returns the newest rows and matches nothing against anything, so it \
+                 answers whenever the vault is not empty and has no rate to contribute to",
+                self.browsed
+            )
+        })
     }
 
     /// The split by who asked, printed only when more than one kind of caller searched.
@@ -774,11 +812,26 @@ pub fn searches(conn: &Connection, since: Option<f64>) -> Result<Searches> {
             .map(|n| n as usize)
             .map_err(sql("counting searches"))
     };
+    // One definition, negated at four call sites, so `ran + browsed` is the ledger by
+    // construction rather than by two predicates agreeing. The `ORIGIN_SESSION` docstring above
+    // records what four independent spellings of one word cost the last time.
+    let browse = is_browse();
     Ok(Searches {
-        ran: one("SELECT count(*) FROM searches WHERE ts >= ?1")?,
-        answered: one("SELECT count(*) FROM searches WHERE hits > 0 AND ts >= ?1")?,
-        sessions: one("SELECT count(DISTINCT session) FROM searches WHERE ts >= ?1")?,
-        crossed: one("SELECT count(*) FROM searches WHERE foreign_hits > 0 AND ts >= ?1")?,
+        ran: one(&format!(
+            "SELECT count(*) FROM searches WHERE ts >= ?1 AND NOT ({browse})"
+        ))?,
+        answered: one(&format!(
+            "SELECT count(*) FROM searches WHERE hits > 0 AND ts >= ?1 AND NOT ({browse})"
+        ))?,
+        browsed: one(&format!(
+            "SELECT count(*) FROM searches WHERE ts >= ?1 AND ({browse})"
+        ))?,
+        sessions: one(&format!(
+            "SELECT count(DISTINCT session) FROM searches WHERE ts >= ?1 AND NOT ({browse})"
+        ))?,
+        crossed: one(&format!(
+            "SELECT count(*) FROM searches WHERE foreign_hits > 0 AND ts >= ?1 AND NOT ({browse})"
+        ))?,
         // Over the whole vault, not the window: a note written last month is still available to
         // be returned today, so windowing this would understate the opportunity.
         shareable: conn
@@ -791,10 +844,10 @@ pub fn searches(conn: &Connection, since: Option<f64>) -> Result<Searches> {
             .map_err(sql("counting shareable-scope notes"))?,
         by_origin: {
             let mut stmt = conn
-                .prepare(
+                .prepare(&format!(
                     "SELECT origin, count(*), sum(hits > 0) FROM searches
-                      WHERE ts >= ?1 GROUP BY origin ORDER BY count(*) DESC",
-                )
+                      WHERE ts >= ?1 AND NOT ({browse}) GROUP BY origin ORDER BY count(*) DESC"
+                ))
                 .map_err(sql("counting searches by origin"))?;
             let rows = stmt
                 .query_map(params![floor], |r| {
@@ -822,6 +875,23 @@ pub fn searches(conn: &Connection, since: Option<f64>) -> Result<Searches> {
         // discarded.
         terms_unrecorded: bucket(conn, floor, "terms IS NULL")?.0,
     })
+}
+
+/// The SQL predicate for "this row carries no query", held in one place.
+///
+/// **`IS 0`, not `= 0`, and the difference is the whole correctness of this function.** A path or
+/// `across` row stores `terms` as NULL because it has no query to count, so `terms = 0` evaluates
+/// to NULL for it, `NOT (lane = 'text' AND NULL)` is NULL, and SQLite's `WHERE` drops a NULL row
+/// exactly as it drops a false one. Spelled with `=`, the browse exclusion would have silently
+/// deleted every path-lane search from `ran`, `sessions` and `crossed` — a filter written to
+/// remove 49 rows removing several hundred instead, in the direction nothing would flag. SQLite's
+/// `IS` is NULL-safe equality and gives false there, which is the answer wanted.
+///
+/// The `lane` term is not redundant with it. NULL-safety keeps path rows out of the browse
+/// bucket; naming the lane keeps the definition true to what it claims rather than true by
+/// coincidence — the distinction D51 was written about.
+fn is_browse() -> String {
+    format!("lane = '{LANE_TEXT}' AND terms IS 0")
 }
 
 /// `(ran, answered)` for the **human** text searches matching one term-count predicate.
@@ -1513,7 +1583,12 @@ mod tests {
         )
         .expect("recorded");
         let s = super::searches(&conn, None).expect("counted");
-        assert_eq!(s.ran, 1, "the browse is still a search that was run");
+        assert_eq!(
+            s.ran, 0,
+            "a browse asks nothing, so it is not a query that ran — this said 1 until the same \
+             argument the docstring above makes for the term buckets was applied to the rate"
+        );
+        assert_eq!(s.browsed, 1, "and it is recorded, not dropped");
         assert_eq!(s.one_term, (0, 0), "and it is not a one-term query");
         assert_eq!(s.multi_term, (0, 0));
         assert_eq!(
@@ -1601,6 +1676,182 @@ mod tests {
         assert_eq!(s.one_term, (0, 0));
     }
 
+    /// **A browse is not a search that succeeded; it is not a search.**
+    ///
+    /// The defect this pins, measured on the real board 2026-09-11: 49 of 306 `integration` rows
+    /// were devt's availability probe — `recall --json --limit 1`, no query — and all 49 answered,
+    /// because a query-less recall returns the newest rows from the index and matches nothing
+    /// against anything. `integration 203/306 · 0.66` therefore contained a sub-population that
+    /// could not miss; without it the same lane is `154/257 · 0.60`.
+    ///
+    /// Both spellings of "no query" are here because both reach the same branch from different
+    /// call sites: `--limit 1` with no positional argument gives `None`, and an empty string
+    /// gives `Some("")`. A fixture carrying only one of them would leave the other free to drift.
+    #[test]
+    fn a_browse_is_counted_apart_and_leaves_every_rate_it_used_to_flatter_alone() {
+        let (_d, conn) = board();
+        let found = [hit()];
+        recorded(
+            &conn,
+            LANE_TEXT,
+            ORIGIN_INTEGRATION,
+            Some("token"),
+            &found,
+            100.0,
+        );
+        recorded(
+            &conn,
+            LANE_TEXT,
+            ORIGIN_INTEGRATION,
+            Some(""),
+            &found,
+            101.0,
+        );
+        recorded(&conn, LANE_TEXT, ORIGIN_INTEGRATION, None, &found, 102.0);
+
+        let s = super::searches(&conn, None).expect("counted");
+        assert_eq!(
+            s.ran, 1,
+            "one row carried a query; the other two carried none"
+        );
+        assert_eq!(
+            s.answered, 1,
+            "and a browse cannot answer a question nobody asked"
+        );
+        assert_eq!(
+            s.browsed, 2,
+            "both spellings of no-query land in the browse bucket"
+        );
+        assert_eq!(
+            s.by_origin,
+            vec![(ORIGIN_INTEGRATION.to_string(), 1, 1)],
+            "the published per-origin rate is over queries, or it is 3/3 and always will be"
+        );
+    }
+
+    /// **`terms = 0` instead of `terms IS 0` would have deleted every path search, silently.**
+    ///
+    /// A path row stores `terms` as NULL, so `terms = 0` is NULL for it, `NOT (lane = 'text' AND
+    /// NULL)` is NULL, and SQLite's `WHERE` drops a NULL row exactly as it drops a false one. The
+    /// exclusion would have removed several hundred rows while appearing to remove 49 — and in
+    /// the direction that makes every number smaller, which no assertion about the browse count
+    /// would notice.
+    ///
+    /// This is the one mistake in this change that could not be seen by reading it, which is why
+    /// it gets a fixture of its own rather than an extra assertion on the test above.
+    #[test]
+    fn a_path_search_survives_the_browse_exclusion_because_null_is_not_zero() {
+        let (_d, conn) = board();
+        let found = [hit()];
+        recorded(&conn, LANE_PATH, ORIGIN_SESSION, None, &found, 100.0);
+        recorded(&conn, LANE_TEXT, ORIGIN_SESSION, Some(""), &found, 101.0);
+
+        let s = super::searches(&conn, None).expect("counted");
+        assert_eq!(
+            s.ran, 1,
+            "a path lookup has a query — a path — and is a search; only the text row was a browse"
+        );
+        assert_eq!(s.browsed, 1, "and exactly one row was");
+        assert_eq!(
+            s.sessions, 1,
+            "the session that ran the path search still counts"
+        );
+    }
+
+    /// **The reader names the lane itself, rather than relying on the writer never storing one.**
+    ///
+    /// D51's shape, caught by replaying the mutation rather than by reading the code. Dropping
+    /// `lane = 'text'` from [`is_browse`] leaves the whole suite green, because `record_search`
+    /// stores `terms` as NULL for every other lane and `NULL IS 0` is already false — the guard
+    /// is defence behind an invariant a different function keeps, and *"correct by accident"* is
+    /// indistinguishable from correct until that function changes.
+    ///
+    /// A raw INSERT is the only fixture that can separate them: it is what a hand-edited board,
+    /// or a future writer that starts counting terms on the path lane, looks like from the
+    /// reader's side. The sibling test twenty lines up does exactly this for the term buckets,
+    /// and its existence is why this hole was worth looking for at all.
+    #[test]
+    fn a_path_row_carrying_zero_terms_is_not_a_browse_because_the_reader_checks_the_lane() {
+        let (_d, conn) = board();
+        conn.execute(
+            "INSERT INTO searches (session, ts, lane, origin, hits, foreign_hits, terms)
+             VALUES ('s', 100.0, 'path', 'session', 1, 0, 0)",
+            [],
+        )
+        .expect("a path row with a term count, which only a writer bug produces");
+
+        let s = super::searches(&conn, None).expect("counted");
+        assert_eq!(
+            s.browsed, 0,
+            "a path lookup is not a query-less recall, whatever its term column happens to say"
+        );
+        assert_eq!(s.ran, 1, "and it is still a search that ran");
+    }
+
+    /// **A browse that happens to return a foreign note is not evidence about cross-repo reach.**
+    ///
+    /// `crossed` and `sessions` are the two counts easiest to leave behind when a population is
+    /// narrowed, because neither is a ratio on its own — they are the *denominator's* companions,
+    /// printed beside `ran` and read against it. A session that only ever browsed has not been
+    /// exposed to retrieval at all, and Q10's differentiator cannot be evidenced by a row that
+    /// returned the newest note in the vault regardless of what was asked.
+    #[test]
+    fn a_browse_moves_neither_the_cross_repo_count_nor_the_session_exposure() {
+        let (_d, conn) = board();
+        let foreign = [note("elsewhere")];
+        super::record_search(
+            &conn,
+            &Search {
+                session: "only-ever-browsed",
+                lane: LANE_TEXT,
+                origin: ORIGIN_INTEGRATION,
+                query: None,
+            },
+            &foreign,
+            "nest",
+            100.0,
+        )
+        .expect("recorded");
+
+        let s = super::searches(&conn, None).expect("counted");
+        assert_eq!(
+            s.browsed, 1,
+            "the row is recorded — the cost was paid and is not hidden"
+        );
+        assert_eq!(s.ran, 0);
+        assert_eq!(
+            s.crossed, 0,
+            "a foreign hit nobody asked for is not cross-repo reach"
+        );
+        assert_eq!(s.sessions, 0, "browsing is not exposure to retrieval");
+        assert!(
+            s.by_origin.is_empty(),
+            "an origin that only browsed did not search, and a 0/0 row is padding (M23)"
+        );
+    }
+
+    /// **The browse line fires on what was excluded, and a truth table is what proves it.**
+    ///
+    /// `browsed > 0` relaxed to `>= 0` is the single commonest survivor in this codebase's
+    /// renderers — thirty-seven of `status.rs`'s forty in one round sat on exactly that shape
+    /// (M27). A presence-only test cannot see it; the `false` row here is what does, and the
+    /// `true` rows are what stop the `false` row being vacuous.
+    #[test]
+    fn the_browse_note_fires_only_when_something_was_actually_excluded() {
+        for (browsed, expected) in [(0usize, false), (1, true), (49, true)] {
+            let s = Searches {
+                browsed,
+                ..Default::default()
+            };
+            assert_eq!(
+                s.browse_note().is_some(),
+                expected,
+                "browsed = {browsed} should {} a line",
+                if expected { "produce" } else { "produce no" }
+            );
+        }
+    }
+
     /// **Every prose sentence `Searches` can print, checked as a class.**
     ///
     /// M24's defect is a wrapped string literal whose continuation keeps its indentation, so the
@@ -1628,6 +1879,10 @@ mod tests {
         rec("session", "solo", &found);
         rec("session", "two words", &[]);
         rec("integration", "swept", &found);
+        // A browse, so `browse_note` has something to say. Without this row it returns `None`,
+        // is skipped by the `flatten` below, and joins the array while being checked by nothing
+        // — the vacuous-needle shape M27 records, arriving in the test written to prevent it.
+        rec("integration", "", &found);
         let foreign = IndexedNote {
             id: NoteId::observation("elsewhere", "f"),
             ..hit()
@@ -1649,6 +1904,7 @@ mod tests {
         let s = super::searches(&conn, None).expect("counted");
         let sentences = [
             Some(s.note(1)),
+            s.browse_note(),
             s.origin_note(),
             s.terms_note(),
             Some(s.crossed_note()),
@@ -1666,7 +1922,7 @@ mod tests {
             crate::assert_rendered_shape("Searches sentence", &line);
         }
         assert_eq!(
-            seen, 4,
+            seen, 5,
             "the fixture must reach every sentence, or the ones it misses are unguarded"
         );
     }
@@ -1812,14 +2068,19 @@ mod tests {
         let local = [note("nest")];
         let mixed = [note("nest"), note("elsewhere")];
 
-        let rec = |sess, lane, found: &[IndexedNote], at| {
+        // **Every text row carries a real query, and it did not always.** This fixture passed
+        // `None` throughout, which was invisible while a browse counted in `ran` — the moment
+        // browses were excluded, three of its four rows left the population and the test claiming
+        // "one row per search" was measuring one row per browse. M17's shape: a fixture that
+        // stops reaching the branch its rule is about, found by the rule changing under it.
+        let rec = |sess, lane, query, found: &[IndexedNote], at| {
             super::record_search(
                 &conn,
                 &Search {
                     session: sess,
                     lane,
                     origin: "session",
-                    query: None,
+                    query,
                 },
                 found,
                 "nest",
@@ -1827,10 +2088,10 @@ mod tests {
             )
             .expect("recorded")
         };
-        rec("sess-a", LANE_TEXT, none, 100.0);
-        rec("sess-a", LANE_TEXT, none, 101.0); // the same query again
-        rec("sess-a", LANE_PATH, &mixed, 102.0);
-        rec("sess-b", LANE_TEXT, &local, 103.0);
+        rec("sess-a", LANE_TEXT, Some("q"), none, 100.0);
+        rec("sess-a", LANE_TEXT, Some("q"), none, 101.0); // the same query again
+        rec("sess-a", LANE_PATH, None, &mixed, 102.0);
+        rec("sess-b", LANE_TEXT, Some("q"), &local, 103.0);
 
         let all = super::searches(&conn, None).expect("counts");
         assert_eq!(all.ran, 4, "one row per search, not per distinct search");

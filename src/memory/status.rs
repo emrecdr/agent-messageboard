@@ -100,6 +100,14 @@ impl Status {
             "searches": {
                 "ran": self.searches.ran,
                 "answered": self.searches.answered,
+                // The population every count beside it excludes. A machine consumer that gets
+                // the rate without the exclusion cannot tell it was made, and this field exists
+                // precisely so it need not trust that `ran` means what it used to.
+                "browsed": self.searches.browsed,
+                // And the sentence, not only the number, for the reason every other caveat is
+                // here: a consumer reading `ran`/`answered` can see `browsed: 49` and still not
+                // know that those 49 were removed rather than merely counted (M26).
+                "browse_note": self.searches.browse_note(),
                 "sessions": self.searches.sessions,
                 "crossed": self.searches.crossed,
                 "shareable": self.searches.shareable,
@@ -402,6 +410,11 @@ pub fn render_status(
     // readable: reaching for a note and not finding one is not the same finding as never
     // reaching (D89).
     let _ = writeln!(out, "{}", st.searches.note(r.unprompted));
+    // Immediately under the count, because it says what that count is *not* — every line below
+    // divides by the same `ran`, so the exclusion has to be read before any of them.
+    if let Some(l) = st.searches.browse_note() {
+        let _ = writeln!(out, "{l}");
+    }
     // Printed between the count and the cross-repo verdict, because it qualifies the count the
     // line above just gave and the one below reads from the same denominator.
     if let Some(l) = st.searches.origin_note() {
@@ -1712,61 +1725,68 @@ mod tests {
         // render two lines that contradict each other.
         st.by_kind = vec![("observation".into(), 2), ("capture".into(), 1)];
 
+        // Something to exclude, so `browse_note` fires. Same reason as the two lines above.
+        st.searches.browsed = 3;
+
         // Each must actually fire in this fixture, or the loop below asserts over nothing — the
         // defect M17 catalogues, and the one this session committed once already.
-        let caveats = [
+        //
+        // **Each row carries where it lives in the document**, because the caveats sit at three
+        // depths and this test used to hold one loop per depth. That is the renderer-counting
+        // problem arriving inside the test written to solve it: the second loop was added for
+        // `unreachable_note` without the first loop's message, and a third would have been added
+        // here for `browse_note`. One loop over a path cannot drift from itself.
+        let caveats: [(&[&str], &str, String); 5] = [
             (
+                &["receipt"],
                 "lane_caveat",
                 st.receipt
                     .lane_caveat()
                     .expect("the fixture's lanes differ, so D74's caveat applies"),
             ),
             (
+                &["receipt"],
                 "arrival_note",
                 st.receipt
                     .arrival_note(st.window)
                     .expect("the fixture is below the floor, so D95's note applies"),
             ),
             (
+                &["receipt"],
                 "tie_note",
                 st.receipt
                     .tie_note()
                     .expect("the fixture has ties, so the numerator caveat applies"),
             ),
+            (
+                &[],
+                "unreachable_note",
+                st.unreachable_note()
+                    .expect("the fixture holds a capture, so D86's disclosure applies"),
+            ),
+            (
+                &["searches"],
+                "browse_note",
+                st.searches
+                    .browse_note()
+                    .expect("the fixture excludes browses, so the exclusion must be disclosed"),
+            ),
         ];
-        // `unreachable_note` hangs off `Status` rather than `Receipt`, so it needs its own lookup
-        // rather than a fourth row above. Listed here for the same reason the others are listed:
-        // the machine surface is the one that had no assertion at all.
-        let status_caveats = [(
-            "unreachable_note",
-            st.unreachable_note()
-                .expect("the fixture holds a capture, so D86's disclosure applies"),
-        )];
 
         let human = render_status(&st, "the window opened 10h ago", &HookState::Installed, 0);
         let machine = st.to_json(&HookState::Installed);
 
-        for (key, text) in &caveats {
+        for (parent, key, text) in &caveats {
             assert!(
                 human.contains(text.as_str()),
                 "{key} never reaches a person:\n{human}"
             );
+            let node = parent.iter().fold(&machine, |doc, p| &doc[p]);
             assert_eq!(
-                machine["receipt"][key].as_str(),
+                node[key].as_str(),
                 Some(text.as_str()),
                 "{key} never reaches a machine, which is the surface that reads a verdict without \
                  the paragraph around it"
-            );
-        }
-        for (key, text) in &status_caveats {
-            assert!(
-                human.contains(text.as_str()),
-                "{key} never reaches a person:\n{human}"
-            );
-            assert_eq!(
-                machine[key].as_str(),
-                Some(text.as_str()),
-                "{key} never reaches a machine"
             );
         }
     }

@@ -5348,3 +5348,67 @@ assertion and is only as strong as the arithmetic underneath it — the same sen
 `nearest`'s tie rule, one type away.
 
 ---
+
+## M78 · A liveness probe answered 49 times out of 49, inside a published rate
+
+**2026-09-11, over the real board, 12 days into the open window.** `amb memory status` published
+`by origin: integration 215/324 · session 66/148`. Reading the rows behind it:
+
+```sql
+SELECT origin, terms, count(*), sum(hits > 0) FROM searches GROUP BY 1, 2;
+```
+
+| origin | terms | rows | answered | rate |
+|---|---|---|---|---|
+| integration | 0 | **49** | **49** | **1.00** |
+| integration | 1 | 240 | 144 | 0.60 |
+| integration | NULL (pre-column) | 17 | 10 | 0.59 |
+| session | NULL (pre-column) | 146 | 65 | 0.45 |
+| session | 4 | 2 | 1 | 0.50 |
+
+**Every one of the 49 zero-term rows is devt's availability probe** — `amb memory recall --json
+--limit 1 --origin integration`, issued by `amb.cjs::status()` so the `MEM_AMB_UNREACHABLE` health
+check has something to read. A query with no terms matches every note (`.all()` over an empty
+term list is vacuously true), so with `--limit 1` against a non-empty vault it returns exactly one
+row, every time. `hits = 1` on all 49.
+
+So the published `0.66` contained a sub-population whose success was guaranteed by construction.
+Excluding it: **154/257 · 0.60** — which is exactly the one-term rate, as it must be, because
+devt's fan-out issues one term per search and that is the whole remaining population.
+
+### The instrument already knew, in a docstring one field away
+
+`Searches::one_term` carried, before this round: *"Browses (0 terms) are excluded — they always
+answer, and folding them in would flatter exactly this number."* The exclusion was applied to that
+one field. `ran`, `answered`, `sessions`, `crossed` and `by_origin` all kept them. One rule, six
+readers, one guarded — D90's arithmetic, and the fifth time in this repository that fixing an
+instance has trained attention on the instance rather than on its siblings (D86, D88, D90, M23).
+
+### What the fix had to avoid, which reading the code would not have shown
+
+`terms = 0` is the obvious spelling and it is wrong. A path or `across` row stores `terms` as
+NULL, so `terms = 0` is NULL there, `NOT (lane = 'text' AND NULL)` is NULL, and SQLite's `WHERE`
+drops a NULL row exactly as it drops a false one. Spelled with `=`, a filter written to remove 49
+rows removes every path-lane search as well — silently, and in the direction that makes every
+number smaller. `IS` is NULL-safe equality and answers false. Pinned by
+`a_path_search_survives_the_browse_exclusion_because_null_is_not_zero`.
+
+### Eight decisions, eight replays, one survivor found and closed
+
+Every guard was mutated by hand and watched go red. Seven reddened first time. The eighth —
+dropping `lane = 'text'` from the predicate — **survived the whole suite**, because
+`record_search` never stores a term count on a non-text lane and `NULL IS 0` is already false:
+defence behind an invariant a different function keeps, which is D51 exactly. Closed with a raw
+`INSERT` of a `lane='path', terms=0` row, the fixture shape this file already uses twenty lines
+above for the same reason.
+
+### The prediction that was on record
+
+`2026-09-05-probing-an-instrument-writes-to-it-and`, written in this repository six days earlier:
+*"Ask before probing whether the probe lands in the denominator — and if it does, either label it
+or subtract it explicitly, because a probe is systematically unrepresentative."* That note is
+about a **human** diagnostic probe, whose queries are chosen to fail and which therefore depresses
+the rate. This is the machine sibling with the opposite sign: chosen to always succeed. The note
+predicted the class and the class arrived through the door it did not name.
+
+Corrects the instrument D89 built and D148 and D151 extended. No decision is reversed by it.
