@@ -22,6 +22,18 @@ pub struct Status {
     pub active: usize,
     pub superseded: usize,
     pub projects: Vec<(String, usize)>,
+    /// `(kind, notes)`, largest first — what the headline count is actually made of.
+    ///
+    /// **The headline is read as "how much is known here", and on this machine most of it can
+    /// never be injected.** Measured 2026-09-09: 102 of 185 notes are `capture` — machine-written
+    /// tool scrollback — against 82 `observation`. D86 excluded captures from injection and was
+    /// right to; it did not change the number the primer prints at the top of every session, which
+    /// still counts them. 38.5% at D86, 55% now, and nothing was reporting the trend.
+    ///
+    /// Captures stay `SEARCHABLE`, so this is not an argument for deleting them (D34, D18 — the
+    /// vault is the truth and nothing is pruned). It is an argument for saying what the number
+    /// contains, which is the same remedy D148 applied to `sessions` and D91 to cross-repo.
+    pub by_kind: Vec<(String, usize)>,
     pub receipt: Receipt,
     pub phases: PhaseReceipts,
     /// How often recall was reached for over the same window, and what it returned (D89).
@@ -70,14 +82,40 @@ impl Status {
             "projects": self.projects.iter()
                 .map(|(p, n)| serde_json::json!({ "project": p, "notes": n }))
                 .collect::<Vec<_>>(),
+            "by_kind": self.by_kind.iter()
+                .map(|(k, n)| serde_json::json!({ "kind": k, "notes": n }))
+                .collect::<Vec<_>>(),
+            "unreachable_note": self.unreachable_note(),
             "receipt": self.receipt.to_json(self.window),
             "phases": self.phases.to_json(),
+            // **Everything the text renderer prints, and it did not used to be.** `by_origin` and
+            // the term split were computed, rendered for a human, and dropped from `--json` — the
+            // M26 asymmetry, on the one surface a second consumer has. It matters here rather than
+            // in the abstract: devt's bridge is *why* the `integration` origin exists, and until
+            // now it could not read the bucket it fills. A number a machine caused and only a
+            // person can see is D91's shape from the other side.
+            //
+            // `shareable` and `reach` are the same omission one commit old — D148 added both to
+            // the struct and to the page, and neither reached the machine half.
             "searches": {
                 "ran": self.searches.ran,
                 "answered": self.searches.answered,
                 "sessions": self.searches.sessions,
                 "crossed": self.searches.crossed,
+                "shareable": self.searches.shareable,
+                "by_origin": self.searches.by_origin.iter()
+                    .map(|(o, ran, answered)| serde_json::json!({
+                        "origin": o, "ran": ran, "answered": answered }))
+                    .collect::<Vec<_>>(),
+                "one_term": { "ran": self.searches.one_term.0, "answered": self.searches.one_term.1 },
+                "multi_term": { "ran": self.searches.multi_term.0, "answered": self.searches.multi_term.1 },
+                // The bucket that decides whether the other two can be compared at all: rows
+                // written before the term count was recorded. On this machine 163 of 164, so the
+                // FTS5 question the split exists to answer is not weakly evidenced — it is
+                // unanswerable, and a reader of `one_term: 0` must be able to see why.
+                "terms_unrecorded": self.searches.terms_unrecorded,
             },
+            "reach": { "arrived": self.reach.arrived, "in_scope": self.reach.in_scope },
             "window_opened_at": self.window,
             "memory_hooks": hooks.as_str(),
             "verdict": self.receipt.verdict(hooks).as_str(),
@@ -86,6 +124,42 @@ impl Status {
             doc["memory_hooks_missing"] = missing.clone().into();
         }
         doc
+    }
+
+    /// How much of the vault the injection lanes can never reach, and what it is.
+    ///
+    /// **Counted against [`NON_INJECTABLE`] rather than against the string `"capture"`.** D51's
+    /// finding was that a rule named in a comment while an unrelated filter did the work is
+    /// correct by accident; the same applies to a *report* of that rule. If a kind is added to the
+    /// partition, this sentence follows it — and if it is not, `KINDS`' own partition assertion
+    /// reddens first.
+    ///
+    /// `None` on a vault where everything is injectable, on [`Receipt::lane_caveat`]'s rule: a
+    /// line printed unconditionally is one nobody reads by the third time. A vault of pure
+    /// observations has nothing to disclose here and should say nothing.
+    pub fn unreachable_note(&self) -> Option<String> {
+        let total: usize = self.by_kind.iter().map(|(_, n)| n).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut shut: Vec<&(String, usize)> = self
+            .by_kind
+            .iter()
+            .filter(|(k, _)| NON_INJECTABLE.contains(&k.as_str()))
+            .collect();
+        if shut.is_empty() {
+            return None;
+        }
+        shut.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let n: usize = shut.iter().map(|(_, c)| c).sum();
+        let parts: Vec<String> = shut.iter().map(|(k, c)| format!("{k} {c}")).collect();
+        Some(format!(
+            "{} of {} note(s) can never be injected — {} — so the count above is not the corpus \
+             the receipt measures (D86)",
+            n,
+            total,
+            parts.join(" · "),
+        ))
     }
 }
 
@@ -124,6 +198,11 @@ pub fn render_status(
             out,
             "  ! the index disagrees with the vault — run `amb memory index`"
         );
+    }
+    // Directly beneath the count it qualifies, for the reason D69 moved a caveat *above* its
+    // ratio: a disclosure read after the number has been believed has already failed.
+    if let Some(line) = st.unreachable_note() {
+        let _ = writeln!(out, "  ! {line}");
     }
     // *Is this actually capturing?* answered without reading a log — the question claude-mem's
     // corpus shows nobody could answer for three months.
@@ -194,6 +273,14 @@ pub fn render_status(
         );
         if let Some(caveat) = r.lane_caveat() {
             let _ = writeln!(out, "  ! {caveat}");
+        }
+        // **Beside the exposure caveat, because it is the same rule on the other half of the
+        // fraction.** `lane_caveat` says the denominators are not comparable; this says the
+        // numerators are not independent. Both are printed above `unprompted` and above the
+        // verdict, on D69's ordering — a caveat underneath is read after the ratio has been
+        // believed (D148 left the split unqualified; the tie-break was never written down).
+        if let Some(tie) = r.tie_note() {
+            let _ = writeln!(out, "  ! {tie}");
         }
     }
     // **The only citations that are not the system's own echo**, and the reason they are counted
@@ -371,6 +458,17 @@ pub fn status(conn: &Connection, since: Option<f64>) -> Result<Status> {
         .flatten()
         .collect();
     drop(stmt);
+    let mut stmt = conn
+        .prepare("SELECT kind, count(*) FROM notes GROUP BY 1 ORDER BY 2 DESC, 1")
+        .map_err(sql("summarising the vault by kind"))?;
+    let by_kind: Vec<(String, usize)> = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+        })
+        .map_err(sql("summarising the vault by kind"))?
+        .flatten()
+        .collect();
+    drop(stmt);
     Ok(Status {
         vault,
         on_disk,
@@ -379,6 +477,7 @@ pub fn status(conn: &Connection, since: Option<f64>) -> Result<Status> {
         active: count(Some(ACTIVE))?,
         superseded: count(Some(SUPERSEDED))?,
         projects,
+        by_kind,
         receipt: receipt(conn, since)?,
         phases: match vault_path() {
             Some(v) => phase_receipts(conn, &v, crate::db::now()?)?,
@@ -947,6 +1046,9 @@ mod tests {
             active: 3,
             superseded: 0,
             projects: vec![("nest".into(), 3)],
+            // All injectable, so `unreachable_note` is silent here and the capture case gets its
+            // own fixture — otherwise every ordering test in this module would carry the line.
+            by_kind: vec![("observation".into(), 3)],
             receipt: Receipt {
                 injected: 40,
                 cited: 5,
@@ -957,6 +1059,7 @@ mod tests {
                 recency_sessions: 3,
                 path_sessions: 2,
                 by_force: vec![("advice".into(), 57, 5)],
+                cited_both_lanes: 0,
             },
             phases: PhaseReceipts::default(),
             searches: Searches::default(),
@@ -1601,8 +1704,15 @@ mod tests {
     fn every_caveat_reaches_the_human_surface_and_the_machine_one() {
         let mut st = filled();
         st.window = Some(1.0);
+        // Two ties, so `tie_note` fires. Without this the entry below asserts over `None` and the
+        // enumeration grows a row that proves nothing — M17's shape, inside the test that exists
+        // to close exactly this hole.
+        st.receipt.cited_both_lanes = 2;
+        // Same, for the composition disclosure. Kept summing to `on_disk` so the fixture does not
+        // render two lines that contradict each other.
+        st.by_kind = vec![("observation".into(), 2), ("capture".into(), 1)];
 
-        // Both must actually fire in this fixture, or the loop below asserts over nothing — the
+        // Each must actually fire in this fixture, or the loop below asserts over nothing — the
         // defect M17 catalogues, and the one this session committed once already.
         let caveats = [
             (
@@ -1617,7 +1727,21 @@ mod tests {
                     .arrival_note(st.window)
                     .expect("the fixture is below the floor, so D95's note applies"),
             ),
+            (
+                "tie_note",
+                st.receipt
+                    .tie_note()
+                    .expect("the fixture has ties, so the numerator caveat applies"),
+            ),
         ];
+        // `unreachable_note` hangs off `Status` rather than `Receipt`, so it needs its own lookup
+        // rather than a fourth row above. Listed here for the same reason the others are listed:
+        // the machine surface is the one that had no assertion at all.
+        let status_caveats = [(
+            "unreachable_note",
+            st.unreachable_note()
+                .expect("the fixture holds a capture, so D86's disclosure applies"),
+        )];
 
         let human = render_status(&st, "the window opened 10h ago", &HookState::Installed, 0);
         let machine = st.to_json(&HookState::Installed);
@@ -1634,6 +1758,89 @@ mod tests {
                  the paragraph around it"
             );
         }
+        for (key, text) in &status_caveats {
+            assert!(
+                human.contains(text.as_str()),
+                "{key} never reaches a person:\n{human}"
+            );
+            assert_eq!(
+                machine[key].as_str(),
+                Some(text.as_str()),
+                "{key} never reaches a machine"
+            );
+        }
+    }
+
+    /// The composition disclosure fires exactly when some of the vault cannot be injected.
+    ///
+    /// **A truth table with a presence row**, because the `None` arm alone would pass against a
+    /// function that never says anything (M27). The middle case is the one that matters: a vault
+    /// with notes in it, all of them injectable, must stay silent — otherwise the line is
+    /// decoration and stops being read by the third time (D69, `lane_caveat`'s rule).
+    #[test]
+    fn the_composition_line_appears_only_when_something_can_never_be_injected() {
+        let mut st = empty();
+        assert_eq!(
+            st.unreachable_note(),
+            None,
+            "an empty vault discloses nothing"
+        );
+
+        st.by_kind = vec![("observation".into(), 9)];
+        assert_eq!(
+            st.unreachable_note(),
+            None,
+            "every note is injectable, so the count above needs no qualifying"
+        );
+
+        st.by_kind = vec![("capture".into(), 11), ("observation".into(), 9)];
+        let said = st.unreachable_note().expect("captures are never injected");
+        assert!(
+            said.contains("11 of 20"),
+            "the share is the finding: {said}"
+        );
+        assert!(said.contains("capture 11"), "and which kind it is: {said}");
+    }
+
+    /// The disclosure is derived from `NON_INJECTABLE`, not from the word "capture".
+    ///
+    /// **D51's finding, applied to a renderer rather than to a filter.** A report of a rule that
+    /// spells the rule out again is correct only by coincidence, and stays correct only until the
+    /// rule changes. Deleting `capture` from `NON_INJECTABLE` must change this sentence; hardcoding
+    /// the string would leave it saying the same thing about a kind that is now injected.
+    #[test]
+    fn the_composition_line_reads_the_partition_rather_than_naming_a_kind() {
+        let mut st = empty();
+        // Every non-injectable kind is counted, not just the one that happens to be common here.
+        st.by_kind = NON_INJECTABLE
+            .iter()
+            .map(|k| ((*k).to_string(), 2))
+            .chain(std::iter::once(("observation".to_string(), 1)))
+            .collect();
+        let said = st.unreachable_note().expect("the partition is non-empty");
+        for k in NON_INJECTABLE {
+            assert!(said.contains(k), "{k} is excluded and unmentioned: {said}");
+        }
+        assert!(
+            said.contains(&format!(
+                "{} of {}",
+                NON_INJECTABLE.len() * 2,
+                NON_INJECTABLE.len() * 2 + 1
+            )),
+            "the total follows the partition's size: {said}"
+        );
+        // **The needles above sit on either side of the separator and cannot see it** — M24's
+        // shape, and M76 found the identical hole in `render_roster` the same week. Deleting the
+        // `join(" · ")` argument runs every kind together ("candidate 2capture 2") and each
+        // `contains` still passes, because each needle lands on one side of the damage. Asserted
+        // as one region rather than as two points, and built from the constant so the expectation
+        // follows the partition the way the sentence does.
+        let mut expected: Vec<String> = NON_INJECTABLE.iter().map(|k| format!("{k} 2")).collect();
+        expected.sort();
+        assert!(
+            said.contains(&expected.join(" · ")),
+            "the kinds run together — the separator is unasserted: {said}"
+        );
     }
 
     /// A vault that exists and has nothing in it — the state of every board on the day memory is
@@ -1650,6 +1857,7 @@ mod tests {
             active: 0,
             superseded: 0,
             projects: Vec::new(),
+            by_kind: Vec::new(),
             receipt: Receipt::default(),
             phases: PhaseReceipts::default(),
             searches: Searches::default(),
@@ -1718,7 +1926,7 @@ mod tests {
         //
         // A needle list can only assert the lines someone thought to name, and one of them turned
         // out to be vacuous. Every warning `render_status` prints carries the same `  ! ` prefix —
-        // there are eight — and on a healthy, empty, installed board not one of them is true. So a
+        // there are ten — and on a healthy, empty, installed board not one of them is true. So a
         // ninth added without a guard, or with a guard that admits zero, fails here without anyone
         // having to remember it. This is what catches `failures > 0`, which the list above never
         // named: its own guard is asserted end-to-end by

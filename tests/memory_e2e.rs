@@ -578,6 +578,44 @@ fn with_no_vault_configured_memory_is_off_rather_than_broken() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // **`cite` is a write to the ledger and has to refuse for the same reason `observe` does.**
+    // It reads no vault file, so nothing stops it working — the *index* still holds note rows a
+    // vault no longer backs, so `resolve` succeeds and a citation lands on a layer nobody enabled.
+    // Observed exiting 0 and recording, before this line existed.
+    //
+    // The code matters as much as the refusal: 65 would say "that note is missing" and 78 says
+    // "memory is off". devt's bridge maps them to different reasons and stops on one of them, so
+    // the two are not interchangeable to the only machine reading this surface.
+    let out = b.try_run("uuid-a", &["memory", "cite", "nest/2026-01-01-anything"]);
+    assert_eq!(
+        out.status.code(),
+        Some(78),
+        "citing with no vault is a configuration error, not a missing note: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // **A query-less `recall` is the hole D35's switch had, and it is the one a machine probes
+    // with.** `memory::search` reaches `require_vault` only because *matching* must read note
+    // files; a browse returns the newest index rows and needs none, so it answered with titles,
+    // excerpts and vault paths while memory was off — and recorded a `searches` row doing it.
+    //
+    // Both spellings are asserted because only the second was broken, and a suite that checks the
+    // one that always worked would have reported this as covered. devt's bridge probes
+    // availability with exactly the query-less form, so this was also the reason its status()
+    // could never say `memory_disabled`.
+    for argv in [
+        vec!["memory", "recall", "anything"],
+        vec!["memory", "recall", "--json", "--limit", "1"],
+    ] {
+        let out = b.try_run("uuid-a", &argv);
+        assert_eq!(
+            out.status.code(),
+            Some(78),
+            "`{}` answered with memory switched off",
+            argv.join(" ")
+        );
+    }
+
     // And the hook is silent, not absent — the same rule as "no board, no output".
     let mut c = b.cmd("uuid-a");
     c.args(["hook", "memory"]);

@@ -8704,3 +8704,103 @@ which is why the exemption is asserted directly rather than left to follow from 
 - **A shorter window.** Below a few seconds the read stops paying for itself on a busy session,
   which is the case the change exists for.
 - **Throttling `amb register` itself.** It is the one command whose entire purpose is the write.
+
+## D151 · The receipt names its tie-break, `recall` obeys the kill switch, and a citation no longer requires authorship
+
+**Decided 2026-09-09.** Three changes to the memory instrument. None alters what is injected, so
+the open window (D87) is untouched — `order_and_cap` is not read by any of them.
+
+### The lane split had an undocumented tie-break carrying most of its evidence
+
+D42 splits injections into two lanes so their cite rates can answer `MEMORY-DESIGN.md` §6's open
+question. The denominators split cleanly: `injected` and `injected_file` are distinct events. **The
+numerator has no lane** — a `cited` row records session, kind, scope and slug, never how the note
+arrived.
+
+`receipt` resolves this correctly and always has: `cited_after_file` is computed with
+`exclude: Some("injected")`, so a note shown by both lanes in one session is credited to recency
+and the three numerators partition (`cited + cited_after_file + unprompted` equals the cites in the
+window). That property is what made the choice look like bookkeeping.
+
+It is not bookkeeping when the ties are most of the evidence. Measured on the real board, window
+opened 2026-08-29, read 2026-09-09:
+
+| attribution | by recency | by path | reads as |
+|---|---|---|---|
+| ties → recency (as shipped) | 13/107 · 0.121 | 6/124 · 0.048 | path anchoring 2.5× worse |
+| ties → path | 2/107 · 0.019 | 17/124 · 0.137 | path anchoring 7× better |
+
+Same cites, repartitioned; **eleven of the nineteen attributable ones are ties**. The comparison
+the split exists to make reverses on the attribution rule.
+
+**Nineteen, not twenty.** An `unprompted` cite had no injection in its session, so it cannot be a
+tie and belongs to neither lane by construction. The first version of this caveat divided by all
+twenty and printed `11 of 20` directly beneath a headline reading `19 cited` — one quantity, two
+totals, one page. Question 1 of this project's own ratio rule, inside a caveat written to answer
+question 1.
+
+**And at 58% of the attributable evidence, this is not a caveat.** D74's existing sentence says the
+two lanes had different *exposure*; this says the split is decided by an attribution convention
+rather than by observation, so while the ties dominate the comparison cannot answer §6 at all. The
+receipt says that outright — but computes it rather than asserting it: with few ties the ordering
+is stable under either rule, and then the reader is told only that a convention exists, which is
+all that is then true.
+
+`Receipt::cited_both_lanes` and `tie_note` publish the count beside the ratios. **The remedy is
+D74's own** — publish the exposure rather than pick a better ratio — and this is the first instance
+of that family in a *numerator*. Every one catalogued in `CLAUDE.md` sits in a denominator, which
+is why the four ratio questions there do not catch it: both denominators are honest and both
+already print their session counts.
+
+**Rejected: recording the arrival lane on the `cited` event.** It is the real fix and it is a
+schema and primer change, so it belongs at a window boundary. A caveat costs nothing and can ship
+inside the window.
+
+**Found by a second reader, and worth recording as a property of audits rather than of anyone's
+attention.** D148 was written four hours earlier and its entire subject is this receipt. It found
+two numbers that were zero by construction and published the populations beside them, and read
+straight past a third — in the same command — that reverses under its own undocumented tie-break.
+D148 does not quote the lane figures, so nothing in it is false; it is incomplete in exactly the way
+it warns about. The lane finding here was then reproduced independently from the other end before
+either of us acted on it, which is the only reason the `11 of 19` correction exists: the first
+version of this entry said twenty.
+
+### `amb memory recall` answered with memory switched off
+
+`memory::search` calls `require_vault` because *matching* must read note files. A query-less
+`recall` is a browse — newest index rows, no file read — so it never reached that call. With
+`AMB_VAULT` unset it returned titles, excerpts, file lists and vault paths, exited 0, and recorded
+a `searches` row on a layer nobody enabled.
+
+**D51's shape one level up: the guard was correct by accident**, because an unrelated requirement
+happened to need the same resource. D35 says unset means off; off now means off, gated once at the
+command before anything is read or recorded.
+
+Found through devt, whose bridge probes availability with exactly that query-less recall — so its
+`status()` could never return `memory_disabled`, and the health check written to consume that
+reason would have been dead for its main case.
+
+### A citation could only be recorded by writing a note
+
+`cites` is a field on a note and the only writer is the note write path. So a session whose
+question an injected note answered *completely* — leaving nothing new to record — writes no note
+and therefore no citation. **The receipt D59 retires the layer on systematically under-counts its
+own best case**, and the same applies to every non-authoring consumer: `status` already prints that
+devt's fan-out "cannot cite", which is true of any reader, not just a machine.
+
+`amb memory cite <id>` records the same event through the same ledger. Still written by the read
+path (D38/D39), still stores no content (D34), still authors nothing in a repo (D11). It reports
+how many rows were new, because a repeat cite in one session is a no-op under `note_events`' key
+(D77) and "recorded" must not print identically to "already on record" — D87's rule for
+`window --open`, which generalises.
+
+**Not changed: the primer.** Advertising the command edits what a session is shown, which restarts
+the window (D79). The command ships now; the banner waits for the boundary.
+
+### Not changed here
+
+The force ordering. D148 measured it, found it unevidenced and weakly contradicted, and deferred
+removing it to the next window boundary. Nothing above touches `order_and_cap`, and the vault
+composition line added to `status` is a disclosure about the corpus, not a change to selection.
+
+---

@@ -57,15 +57,26 @@ pub fn record_injected(
     at: f64,
     source: Source,
 ) -> Result<()> {
-    record(conn, session, ids, source.event(), at)
+    // The count is meaningless here: the caller has nothing to tell anyone, and an injection that
+    // was already recorded this session is the primary key doing its job (D77).
+    record(conn, session, ids, source.event(), at)?;
+    Ok(())
 }
 
 /// Record that this session says a note changed what it did.
-pub fn record_cited(conn: &Connection, session: &str, ids: &[NoteId], at: f64) -> Result<()> {
+///
+/// **Returns how many rows were actually new**, which only matters on the one caller that reports
+/// to a person. Citing the same note twice in one session is a no-op under the primary key — right
+/// for the denominator (D77) and wrong to print as a fresh acknowledgement, because "recorded" and
+/// "already on record" have different consequences for the reader. D87 had to make exactly that
+/// distinction for `window --open`, and the reason generalises: a command that says the same thing
+/// whether or not it did anything teaches you to stop reading it.
+pub fn record_cited(conn: &Connection, session: &str, ids: &[NoteId], at: f64) -> Result<usize> {
     record(conn, session, ids, "cited", at)
 }
 
-fn record(conn: &Connection, session: &str, ids: &[NoteId], event: &str, at: f64) -> Result<()> {
+fn record(conn: &Connection, session: &str, ids: &[NoteId], event: &str, at: f64) -> Result<usize> {
+    let mut written = 0;
     for id in ids {
         // **Force is copied onto the event, not left to be joined at read time.** A note's force
         // can change; a join would re-attribute every past injection to its current level, and
@@ -80,14 +91,59 @@ fn record(conn: &Connection, session: &str, ids: &[NoteId], event: &str, at: f64
                 |r| r.get(0),
             )
             .unwrap_or_else(|_| ADVICE.to_string());
-        conn.execute(
-            "INSERT OR IGNORE INTO note_events (session, kind, scope, slug, event, ts, force)
+        written += conn
+            .execute(
+                "INSERT OR IGNORE INTO note_events (session, kind, scope, slug, event, ts, force)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![session, id.kind, id.scope, id.slug, event, at, force],
-        )
-        .map_err(sql("recording a note event"))?;
+                params![session, id.kind, id.scope, id.slug, event, at, force],
+            )
+            .map_err(sql("recording a note event"))?;
     }
-    Ok(())
+    Ok(written)
+}
+
+/// What `amb memory cite` did, so the text and the JSON cannot describe it differently (M26).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Cited {
+    /// Ids that resolved and are now on this session's ledger.
+    pub ids: Vec<String>,
+    /// How many of those were new. `ids.len() - recorded` were already there.
+    pub recorded: usize,
+}
+
+impl Cited {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "cited": self.ids,
+            "recorded": self.recorded,
+            "already": self.ids.len() - self.recorded,
+        })
+    }
+}
+
+/// **Pure, and rendered beside [`Cited::to_json`]** so a change to one is visibly a change to the
+/// other (D92). The count is the whole message, and a count whose only reader is a human report is
+/// this codebase's recurring silent defect — `Redacted.removed` (M27), the capture marker (M51) and
+/// `export.rs`'s `written` (M54) were all a working writer and an unasserted print. So the number
+/// is tested at this distance rather than the sentence around it.
+pub fn render_cited(c: &Cited) -> String {
+    if c.ids.is_empty() {
+        return "nothing to cite\n".to_string();
+    }
+    let already = c.ids.len() - c.recorded;
+    let mut out = format!("recorded {} citation(s)\n", c.recorded);
+    if already > 0 {
+        // Said rather than folded into the first number, on D87's rule: a command that prints the
+        // same sentence whether or not it changed anything is one nobody rereads. Citing twice in
+        // a session is correct and is a no-op, and the reader is entitled to know which happened.
+        out.push_str(&format!(
+            "  {already} already on this session's ledger — a repeat cite is a no-op, not a second vote\n"
+        ));
+    }
+    for id in &c.ids {
+        out.push_str(&format!("  {id}\n"));
+    }
+    out
 }
 
 /// Phase 1's receipt. **Arithmetic, not impression.**
@@ -134,6 +190,29 @@ pub struct Receipt {
     /// `(force, injected, cited)`, strongest first. **Read off the events rather than the notes**,
     /// so it reports the force each note actually carried when it was shown (D64).
     pub by_force: Vec<(String, usize, usize)>,
+    /// Cites for a note this session was shown by **both** lanes — counted in [`Self::cited`] and
+    /// deliberately not in [`Self::cited_after_file`].
+    ///
+    /// **The lane split has a tie-break, and until this field existed nothing said so.** A `cited`
+    /// row carries session, kind, scope and slug — never how the note arrived. So a note injected
+    /// at `SessionStart` *and* again before a file read, then cited once, could be credited to
+    /// either lane. `receipt` credits it to recency, and excludes it from the path lane so the two
+    /// numerators partition rather than double-count: `cited + cited_after_file + unprompted`
+    /// equals the cites in the window, which is the property that made the choice look like
+    /// bookkeeping.
+    ///
+    /// It is not bookkeeping when the ties are most of the evidence. Measured on the real board
+    /// 2026-09-09: 11 of 20 cites in the open window were shown by both lanes. As credited,
+    /// recency reads `0.12` against path's `0.05`; award the ties the other way and it is `0.02`
+    /// against `0.14`. **The comparison `MEMORY-DESIGN.md` §6 calls the design's
+    /// weakest-evidenced claim reverses on an attribution rule, not on the data.**
+    ///
+    /// D74 is the same failure one field over, and its remedy is the one taken here: publish the
+    /// exposure beside the ratio rather than pick a better ratio. Every instance this project has
+    /// catalogued sits in a *denominator* — which is why the four ratio questions in `CLAUDE.md`
+    /// miss this one. Both denominators are honest and both are already printed with their session
+    /// counts; the ambiguity is entirely in the numerator.
+    pub cited_both_lanes: usize,
 }
 
 impl Receipt {
@@ -169,6 +248,64 @@ impl Receipt {
              session, so a session that reads its files through a shell raises the first \
              denominator and not the second (D74)",
             self.recency_sessions, self.path_sessions
+        ))
+    }
+
+    /// The sentence that stops the two lane ratios being read as *data* rather than as one
+    /// attribution rule applied to shared evidence. [`Self::cited_both_lanes`] is why.
+    ///
+    /// **`None` when no cite was ambiguous**, on [`Self::lane_caveat`]'s rule: a caveat printed
+    /// unconditionally is one nobody reads by the third time. With zero ties the split is a fact
+    /// about the data and needs no defending; with ties it is a choice, and the reader is entitled
+    /// to know how much of the answer rests on it.
+    ///
+    /// Deliberately states the *direction* of the tie-break as well as the count. "11 cites were
+    /// ambiguous" still lets a reader assume they were dropped or split evenly; only naming the
+    /// lane they went to lets them work out what the other rule would have said.
+    ///
+    /// **The denominator is the *attributable* cites, not every cite.** An earlier version divided
+    /// by `cited + cited_after_file + unprompted`, which put 11 against 20 while the receipt's own
+    /// headline said `19 cited` two lines above — two totals for one quantity on one page. An
+    /// `unprompted` cite had no injection in its session, so it cannot be a tie and belongs to
+    /// neither lane by construction; including it understates the share on a denominator that
+    /// cannot contribute to the numerator. Question 1 of the ratio rule, on a caveat written to
+    /// answer question 1.
+    ///
+    /// **And when the ties are enough to flip the ordering, that is the finding rather than the
+    /// caveat.** D74's existing sentence says the two lanes had different *exposure*; this says the
+    /// split is decided by an attribution convention rather than by observation. Computed rather
+    /// than asserted — with few ties the ordering is stable and the reader is told only that a
+    /// convention exists, which is all that is then true.
+    pub fn tie_note(&self) -> Option<String> {
+        if self.cited_both_lanes == 0 {
+            return None;
+        }
+        // The cites a lane could own. `unprompted` is excluded by construction, not by taste.
+        let attributable = self.cited + self.cited_after_file;
+        let per = |n: usize, d: usize| if d == 0 { 0.0 } else { n as f64 / d as f64 };
+        // What the other rule would have said: award every tie to path instead of recency.
+        let flipped_recency = per(self.cited - self.cited_both_lanes, self.injected);
+        let flipped_path = per(
+            self.cited_after_file + self.cited_both_lanes,
+            self.injected_file,
+        );
+        // `>=` on both sides so "equal" counts as the same answer under either rule and does not
+        // read as a reversal; the claim is that the *ordering* changes, and a tie in the ordering
+        // is not a change.
+        let reverses =
+            (self.session_ratio() >= self.file_ratio()) != (flipped_recency >= flipped_path);
+        let consequence = if reverses {
+            " — and awarding them to path instead reverses which lane looks better, so the split \
+             cannot answer whether path anchoring beats recency (MEMORY-DESIGN §6) while they \
+             dominate"
+        } else {
+            " — the two ratios are one attribution rule apart, not two independent measurements"
+        };
+        Some(format!(
+            "{} of {} attributable cite(s) were shown by both lanes and are counted under recency \
+             — path is credited only with cites for notes recency never showed{} (D74, in the \
+             numerator)",
+            self.cited_both_lanes, attributable, consequence
         ))
     }
 
@@ -852,7 +989,9 @@ impl Receipt {
             // here in the same commit rather than a follow-up.
             "recency_sessions": self.recency_sessions,
             "path_sessions": self.path_sessions,
+            "cited_both_lanes": self.cited_both_lanes,
             "lane_caveat": self.lane_caveat(),
+            "tie_note": self.tie_note(),
             "arrival_note": self.arrival_note(window),
         })
     }
@@ -986,6 +1125,11 @@ pub fn receipt(conn: &Connection, since: Option<f64>) -> Result<Receipt> {
         one(&q)
     };
 
+    // Hoisted because `cited_both_lanes` is the difference between these two, and computing it inline
+    // would run the second query twice and let a later edit change one spelling and not the other.
+    let path_any = cited_with("injected_file", None)?;
+    let path_exclusive = cited_with("injected_file", Some("injected"))?;
+
     Ok(Receipt {
         injected: one("SELECT count(*) FROM note_events WHERE event = 'injected' AND ts >= ?1")?,
         // A cite only counts toward the ratio when the same session was shown the note. Anything
@@ -995,7 +1139,12 @@ pub fn receipt(conn: &Connection, since: Option<f64>) -> Result<Receipt> {
         injected_file: one(
             "SELECT count(*) FROM note_events WHERE event = 'injected_file' AND ts >= ?1",
         )?,
-        cited_after_file: cited_with("injected_file", Some("injected"))?,
+        cited_after_file: path_exclusive,
+        // The ties the line above excludes, derived through the *same* closure so the two can
+        // never drift apart: `path_any` is "cited and shown by path", `path_exclusive` is "…and
+        // not also by recency", and the difference is exactly what the tie-break awarded to
+        // recency (D74, numerator side).
+        cited_both_lanes: path_any - path_exclusive,
         unprompted: one("SELECT count(*) FROM note_events c
               WHERE c.event = 'cited' AND c.ts >= ?1
                 AND NOT EXISTS (SELECT 1 FROM note_events i
@@ -1839,6 +1988,258 @@ mod tests {
         );
     }
 
+    /// **The tie-break, pinned as behaviour rather than left as an implementation detail.**
+    ///
+    /// A `cited` row carries no lane, so a note shown by *both* lanes in one session could be
+    /// credited to either. `receipt` credits it to recency and excludes it from the path lane, so
+    /// the numerators partition — which is right, and is also a choice that silently decides
+    /// `MEMORY-DESIGN.md` §6's comparison whenever ties are a large share of the cites. On the
+    /// real board, 2026-09-09, they were 11 of 20.
+    ///
+    /// Seeded to make both halves fail separately: note `a` is shown by both lanes, note `b` by
+    /// path only. Dropping the `Some("injected")` exclusion makes `cited_after_file` 2; deriving
+    /// `cited_both_lanes` from anything but the difference makes it 0. Neither survives.
+    #[test]
+    fn a_cite_shown_by_both_lanes_lands_under_recency_and_is_reported_as_a_tie() {
+        let (_dir, c) = board();
+        c.execute_batch(
+            "INSERT INTO note_events VALUES ('s','observation','nest','a','injected',100.0,'advice');
+             INSERT INTO note_events VALUES ('s','observation','nest','a','injected_file',100.0,'advice');
+             INSERT INTO note_events VALUES ('s','observation','nest','a','cited',101.0,'advice');
+             INSERT INTO note_events VALUES ('s','observation','nest','b','injected_file',100.0,'advice');
+             INSERT INTO note_events VALUES ('s','observation','nest','b','cited',101.0,'advice');",
+        )
+        .expect("stage one tie and one path-only cite");
+
+        let r = super::receipt(&c, None).expect("receipt");
+        assert_eq!(
+            (r.injected, r.cited),
+            (1, 1),
+            "the tie is credited to recency"
+        );
+        assert_eq!(
+            (r.injected_file, r.cited_after_file),
+            (2, 1),
+            "path is credited only with the cite recency never showed"
+        );
+        assert_eq!(r.cited_both_lanes, 1, "and the tie is reported, not hidden");
+        assert_eq!(
+            r.cited + r.cited_after_file + r.unprompted,
+            2,
+            "the three numerators still partition the cites — that property is what made the \
+             tie-break look like bookkeeping, and it holds either way"
+        );
+    }
+
+    /// A repeat cite in one session is a no-op, and the count says so.
+    ///
+    /// **The count is the message, so the count is what is asserted** — not the sentence around
+    /// it. `Redacted.removed` (M27), the capture marker (M51) and `export.rs`'s `written` (M54)
+    /// were each a working writer whose only reader was a print nobody tested, and each could go
+    /// to zero forever while the surface still rendered.
+    #[test]
+    fn citing_the_same_note_twice_in_one_session_records_once_and_reports_the_repeat() {
+        let (_dir, c) = board();
+        let id = NoteId::scoped(OBSERVATION, "nest", "a");
+
+        assert_eq!(
+            record_cited(&c, "s", std::slice::from_ref(&id), 10.0).expect("first"),
+            1,
+            "the first cite is new"
+        );
+        assert_eq!(
+            record_cited(&c, "s", std::slice::from_ref(&id), 11.0).expect("second"),
+            0,
+            "the second is absorbed by the primary key — right for the denominator (D77), and \
+             the caller has to be able to say so rather than claim a second vote"
+        );
+        assert_eq!(
+            record_cited(&c, "other", std::slice::from_ref(&id), 12.0).expect("other session"),
+            1,
+            "a different session citing the same note is a different fact"
+        );
+    }
+
+    /// The three states of a cite are three sentences, not one.
+    ///
+    /// D87's rule: "already open" and "opened" must not print the same thing. Nothing here is
+    /// hidden behind a count the reader has to subtract for themselves.
+    #[test]
+    fn render_cited_distinguishes_nothing_from_new_from_already_recorded() {
+        assert!(
+            render_cited(&Cited::default()).contains("nothing"),
+            "an empty cite is not a silent success"
+        );
+
+        let fresh = Cited {
+            ids: vec!["nest/a".into(), "nest/b".into()],
+            recorded: 2,
+        };
+        let said = render_cited(&fresh);
+        assert!(said.contains("recorded 2"), "{said}");
+        assert!(
+            !said.contains("already"),
+            "nothing was already there, so nothing is said about it: {said}"
+        );
+
+        let repeat = Cited {
+            ids: vec!["nest/a".into(), "nest/b".into()],
+            recorded: 1,
+        };
+        let said = render_cited(&repeat);
+        assert!(said.contains("recorded 1"), "{said}");
+        assert!(
+            said.contains("1 already"),
+            "the repeat is stated, not left to be derived from two numbers: {said}"
+        );
+        assert!(said.contains("nest/b"), "every id is still listed: {said}");
+        // **`contains` describes points, and a renderer's defects live between them** (M24, and
+        // M76 the same week). Dropping the per-row newline yields "  nest/a  nest/b" and every
+        // needle above still passes, because each one lands on one side of the damage. The shape
+        // is the assertion: one id per line, and the ids are the last lines.
+        let tail: Vec<&str> = said.lines().rev().take(2).collect();
+        assert_eq!(
+            tail,
+            vec!["  nest/b", "  nest/a"],
+            "each id needs its own line, not a run-on: {said:?}"
+        );
+    }
+
+    /// The tie note fires exactly when a cite was ambiguous, and names the lane it went to.
+    ///
+    /// **A truth table, not a needle list.** M27: an absence-only assertion has an unproven
+    /// premise — the `None` row alone would pass if `tie_note` returned `None` unconditionally.
+    /// The presence row is what proves the guard is the thing being tested.
+    #[test]
+    fn the_tie_note_fires_only_when_a_cite_was_shown_by_both_lanes() {
+        let mut r = receipt(2, 10, 4, 0);
+        assert_eq!(r.tie_note(), None, "no ties, nothing to disclose");
+
+        r.cited_both_lanes = 3;
+        let said = r.tie_note().expect("ties are a disclosure");
+        assert!(said.contains('3'), "the count has to be in it: {said}");
+        assert!(
+            said.contains("recency"),
+            "naming the lane the ties went to is the whole point — \"3 were ambiguous\" still \
+             lets a reader assume they were split or dropped: {said}"
+        );
+    }
+
+    /// `Cited`'s machine surface carries what its text surface does.
+    ///
+    /// **The text renderer had three tests and the JSON had none** — M26's asymmetry, in a struct
+    /// added during the same session that fixed M26's asymmetry in `Status::to_json`. Replacing
+    /// the whole body with `Default::default()` survived the suite. `--json` is the surface devt
+    /// reads, so it is the one where silence costs something.
+    #[test]
+    fn the_cited_envelope_carries_the_counts_the_text_does() {
+        let c = Cited {
+            ids: vec!["nest/a".into(), "nest/b".into(), "nest/c".into()],
+            recorded: 1,
+        };
+        let j = c.to_json();
+        assert_eq!(j["recorded"], 1);
+        // Derived, so it is the field most likely to drift from the sentence beside it.
+        assert_eq!(
+            j["already"], 2,
+            "already = ids - recorded, not a second count"
+        );
+        assert_eq!(
+            j["cited"].as_array().map(|a| a.len()),
+            Some(3),
+            "every id travels, not just the newly recorded ones"
+        );
+    }
+
+    /// The reversal test is arithmetic, and arithmetic needs fixtures that can tell operators apart.
+    ///
+    /// **Four mutants survived the truth table above** — `/`→`*`, `/`→`%`, `-`→`/` and `+`→`*` —
+    /// because that test asserts *which branch fired* on numbers where every operator agrees. M17's
+    /// shape: the assertion is on the right function and the fixture never reaches the distinction.
+    ///
+    /// Each row below was searched for rather than guessed: it is a case where the named swap
+    /// changes the branch, so the row dies if the operator changes and no other row has to.
+    #[test]
+    fn the_reversal_arithmetic_is_pinned_by_fixtures_that_separate_the_operators() {
+        // (cited, injected, cited_after_file, injected_file, ties, expect_reversal, kills)
+        let cases = [
+            (1, 5, 0, 5, 1, true, "`-` -> `/` and `+` -> `*`"),
+            (1, 5, 4, 5, 1, false, "`/` -> `%`"),
+            (2, 5, 0, 10, 1, false, "`/` -> `*`"),
+        ];
+        for (cited, injected, after_file, injected_file, ties, expect, kills) in cases {
+            let mut r = receipt(3, injected, cited, 0);
+            r.injected_file = injected_file;
+            r.cited_after_file = after_file;
+            r.cited_both_lanes = ties;
+            let said = r.tie_note().expect("ties are present in every row");
+            assert_eq!(
+                said.contains("reverses"),
+                expect,
+                "reversal detection wrong for {cited}/{injected} vs {after_file}/{injected_file} \
+                 with {ties} tie(s) — this row is what kills {kills}: {said}"
+            );
+        }
+    }
+
+    /// The tie count is a fraction of the cites a lane could own, never of every cite.
+    ///
+    /// **`unprompted` had no injection in its session, so it cannot be a tie.** Dividing by it put
+    /// `11 of 20` under a headline reading `19 cited` — one quantity, two totals, one page.
+    #[test]
+    fn the_tie_count_is_a_share_of_attributable_cites_not_of_every_cite() {
+        let mut r = receipt(2, 10, 4, 1);
+        r.cited_after_file = 2;
+        r.injected_file = 8;
+        r.cited_both_lanes = 3;
+        // 4 recency + 2 path = 6 attributable; the 1 unprompted is not a lane's to claim.
+        let said = r.tie_note().expect("ties");
+        assert!(
+            said.contains("3 of 6"),
+            "the denominator must exclude unprompted: {said}"
+        );
+        assert!(!said.contains("of 7"), "unprompted crept back in: {said}");
+    }
+
+    /// When the ties decide the ordering, the receipt says so; when they do not, it does not.
+    ///
+    /// **A truth table, because the interesting arm is the one that makes a claim.** An assertion
+    /// only on the mild wording would pass against a function that never escalates, which is the
+    /// same hole an absence-only test has (M27). Numbers chosen so each arm is unambiguous rather
+    /// than marginal.
+    #[test]
+    fn the_tie_note_escalates_only_when_the_other_rule_would_reverse_the_lanes() {
+        // Shipped: recency 9/100 = 0.09, path 1/100 = 0.01 — recency ahead.
+        // Flipped: recency 1/100 = 0.01, path 9/100 = 0.09 — path ahead. Reverses.
+        let mut r = receipt(3, 100, 9, 0);
+        r.injected_file = 100;
+        r.cited_after_file = 1;
+        r.cited_both_lanes = 8;
+        let said = r.tie_note().expect("ties");
+        assert!(
+            said.contains("reverses") && said.contains("§6"),
+            "the ties decide the comparison and the receipt has to say so, not merely qualify it: \
+             {said}"
+        );
+
+        // Shipped: recency 9/100 = 0.09, path 30/100 = 0.30 — path ahead.
+        // Flipped: recency 8/100 = 0.08, path 31/100 = 0.31 — path still ahead. No reversal.
+        let mut r = receipt(3, 100, 9, 0);
+        r.injected_file = 100;
+        r.cited_after_file = 30;
+        r.cited_both_lanes = 1;
+        let said = r.tie_note().expect("ties");
+        assert!(
+            !said.contains("reverses"),
+            "one tie does not overturn a 3x gap, and claiming it would be the mirror of the \
+             defect this line exists to fix: {said}"
+        );
+        assert!(
+            said.contains("attribution rule apart"),
+            "the milder form still has to disclose that a convention is in play: {said}"
+        );
+    }
+
     fn receipt(sessions: usize, injected: usize, cited: usize, unprompted: usize) -> Receipt {
         Receipt {
             injected,
@@ -1852,6 +2253,9 @@ mod tests {
             recency_sessions: sessions,
             path_sessions: sessions,
             by_force: Vec::new(),
+            // Zero for the same reason the two session counts are equal: silent by default, so a
+            // test about something else is not reading a caveat it did not ask for.
+            cited_both_lanes: 0,
         }
     }
     /// The caveat fires exactly when the two lanes had different exposure.
@@ -2010,6 +2414,10 @@ mod tests {
             recency_sessions: 4,
             path_sessions: 4,
             by_force: Vec::new(),
+            // Deliberately 0: this fixture pins the three *ratios*, and a non-zero tie count
+            // would add a caveat line to every render that reads it. The tie-break has its own
+            // fixtures below, where it is the thing under test rather than a passenger.
+            cited_both_lanes: 0,
         }
     }
 

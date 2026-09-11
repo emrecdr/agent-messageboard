@@ -5308,3 +5308,43 @@ the same reason. Recorded so the next round does not spend an afternoon on it.
 at EOF returns 0 forever and the break is unreachable. It is reported TIMEOUT rather than CAUGHT,
 and that is a detection: no build of that mutant can pass. `attach.rs` had never had a round before
 this one; it has one now, which is what `check_mutation_coverage.py` was asking for.
+
+## M77 · Five survivors in one session's own new code, and four of them were the same fixture defect
+
+**2026-09-09, `tools/mutants.sh --diff` over the uncommitted D151 diff.** 42 mutants, **36 caught,
+5 missed, 1 unviable**, 20 minutes. Nothing else was building.
+
+**Why diff mode here, and what it does not prove.** A full round over the two rewritten modules
+listed **242** mutants and was abandoned after the baseline: `cargo mutants --list` first showed
+`unreachable_note` yields only **4** mutants for six decisions, because `is_empty()`,
+`NON_INJECTABLE.contains()` and `join(" · ")` are calls rather than operators — M74's lid, exactly
+where this round would have scored well and seen nothing. Diff mode is blind to a deleted test
+(this script's header), which does not bite when the diff only adds tests, and it is not a gate.
+
+| survivor | what it was |
+|---|---|
+| `Cited::to_json` -> `Default::default()` | the JSON surface had **no test at all** |
+| `/` -> `%`, `/` -> `*` in `tie_note` | the ratio arithmetic in the reversal check |
+| `-` -> `/` on the recency numerator | ties subtracted from the wrong side |
+| `+` -> `*` on the path numerator | ties added to the wrong side |
+
+**The first one is the finding.** `Cited` was added in the same session that fixed M26's asymmetry
+in `Status::to_json` — `by_origin`, the term buckets and `reach` computed, rendered for a person and
+dropped from `--json`. Three tests were written against `render_cited` and none against
+`Cited::to_json`, so a struct introduced *while repairing that exact defect* shipped with it.
+Fixing an instance trains attention on the instance.
+
+**The other four are one defect, and it is M17's.** `the_tie_note_escalates_only_when_the_other_rule_would_reverse_the_lanes`
+asserts the right function and reaches the right branch — on numbers where every operator agrees.
+With `injected == injected_file`, `n/d` and `n*d` order identically, so the comparison cannot see
+the swap. **The fixtures were then searched for rather than guessed**: a small model of the
+predicate was run over integer fixtures to find, for each swap, a case where the branch changes.
+Three rows kill all four, each row named with the mutant it is there for, and all five replayed by
+hand and confirmed red.
+
+**The reusable part.** A test over a *ratio* needs unequal denominators or it cannot distinguish
+division from anything else. `assert_eq!(said.contains("reverses"), expect)` looks like a strong
+assertion and is only as strong as the arithmetic underneath it — the same sentence M17 wrote about
+`nearest`'s tie rule, one type away.
+
+---

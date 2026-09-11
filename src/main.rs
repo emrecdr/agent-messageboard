@@ -390,6 +390,17 @@ enum MemoryCommand {
         #[arg(long)]
         project: Option<String>,
     },
+    /// Record that a note changed what you did, without writing a new one.
+    ///
+    /// **The receipt could only ever be written as a side effect of authoring, and that biases it
+    /// against its own best case.** `observe --cites` is the only way to say a note helped, so a
+    /// session whose question a note answered completely — leaving nothing new to record — writes
+    /// no note and therefore no citation. D59 retires the injection layer on that ratio. This is
+    /// the same event through the same ledger, reachable when there is nothing to add.
+    Cite {
+        /// Note ids, as an injection renders them and as `--cites` accepts them.
+        ids: Vec<String>,
+    },
     /// Search the vault yourself.
     Recall {
         /// Matched against titles and excerpts. Omit to list the most recent.
@@ -1899,6 +1910,34 @@ fn run_memory(
             }
         }
 
+        MemoryCommand::Cite { ids } => {
+            // **`AMB_VAULT` unset means the layer is off, and off has to mean off** (D35). Without
+            // this the command exits 0 and records a citation, because the *index* still holds the
+            // note rows the vault no longer backs — so `resolve` succeeds and the ledger grows on
+            // a layer nobody enabled. Every other memory write exits 78 here, and the two states
+            // this conflates are the two devt's bridge maps to different reasons: 78 is
+            // `memory_disabled` and a hard stop, 65 is "that note is missing". Found by running
+            // the command with the vault unset, which no test would have covered.
+            let _ = memory::require_vault()?;
+            // Resolved before anything is recorded, on `observe`'s rule: an unknown id must not
+            // leave a half-written ledger. `resolve` is the same function `--cites` uses, so the
+            // two spellings of "which note is this" cannot diverge.
+            let resolved = ids
+                .iter()
+                .map(|i| memory::resolve(conn, i))
+                .collect::<Result<Vec<_>, Error>>()?;
+            let recorded = memory::record_cited(conn, &me.id, &resolved, at)?;
+            let cited = memory::Cited {
+                ids: resolved.iter().map(memory::NoteId::display).collect(),
+                recorded,
+            };
+            if cli.json {
+                print_json(&cited.to_json());
+            } else {
+                print!("{}", memory::render_cited(&cited));
+            }
+        }
+
         MemoryCommand::Recall {
             query,
             file,
@@ -1908,6 +1947,23 @@ fn run_memory(
             all_projects,
             limit,
         } => {
+            // **D35's kill switch was enforced by an implementation need, not by a policy gate,
+            // and so it had a hole exactly where nothing needed the vault.** `memory::search` calls
+            // `require_vault` because *matching* has to read note files — a query cannot be
+            // answered without them. A query-less `recall` is a browse: it returns the newest rows
+            // straight from the index, needs no file, and therefore never reached that call. So
+            // with `AMB_VAULT` unset — memory off — `amb memory recall --json` answered with
+            // titles, excerpts, files and vault paths, exited 0, and recorded a `searches` row on
+            // a layer nobody enabled.
+            //
+            // D51's shape, one level up: the guard was correct by accident, because an unrelated
+            // requirement happened to need the same resource. The fix is the guard the policy
+            // actually wants, stated once, before anything is read or recorded.
+            //
+            // Found through devt: its bridge probes availability with exactly that query-less
+            // recall, so `status()` could never report `memory_disabled` and the health check
+            // written to consume it would have been dead for its main case.
+            memory::require_vault()?;
             let lane = memory::search_lane(file.is_some(), *across_repos);
             let notes = match file {
                 // A path lookup deliberately ignores --project: "who touched this file, in any
