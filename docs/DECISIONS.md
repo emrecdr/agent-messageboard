@@ -8490,6 +8490,14 @@ so would have been the silence this project keeps finding (D89, D130).
 
 ## D148 · The memory receipt publishes its reach, and two of its zeros were zero by construction
 
+> **Corrected by M80 (2026-10-06). Read that before quoting the reach figures below.** "49
+> arrived, 13 in scope" counted roster rows, and most were registrations that never became
+> sessions — most arrive in pairs within seconds after a `claude` process starts. Over the
+> same window read 37 days in, 66 of 82 rows were such registrations; **2 sessions arrived in a
+> scope holding any note, and both were injected into.** The layer is narrow because sessions are
+> few, not because it missed them. `Reach` now holds those rows out and says how many. The
+> decision itself stands; the 2026-11-15 condition below would now be read against 2, not 13.
+
 **Decided 2026-09-09.** `amb memory status` gains two readings and changes no behaviour:
 
 - **Reach** — `of 49 session(s) that arrived, 13 were in a scope holding any note` — printed

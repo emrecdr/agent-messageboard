@@ -367,21 +367,66 @@ impl Receipt {
 ///
 /// Reported rather than acted on. It does not change the verdict, because changing what the
 /// verdict counts mid-window would rewrite the measurement D87 opened the window to take.
+///
+/// **And that measurement counted registrations as sessions** (M80). A roster row is written by
+/// whatever fires a hook, and on this machine most such rows arrive in pairs within seconds after
+/// a `claude` process starts, then never become anything: no turn ends in them, nothing is read,
+/// sent, claimed or injected, and they are not seen again. Read on 2026-10-06, they were 66 of
+/// the window's 82 rows and 15 of its 17 in scope — which made the layer look as if it were
+/// missing sessions it was never offered. [`is_fleeting`] holds them out of both numbers and [`Reach::fleeting`] publishes how
+/// many, so the exclusion hides nothing; `browsed` does the same for `recall` (M78).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reach {
-    /// Sessions that registered since the window opened.
+    /// Sessions that registered since the window opened, less the fleeting ones.
     pub arrived: usize,
     /// Of those, the ones whose project could see at least one injectable note.
     pub in_scope: usize,
+    /// Registrations held out of both counts above, because [`is_fleeting`] says nothing about
+    /// them was a session.
+    pub fleeting: usize,
 }
 
-/// Count [`Reach`] over the open window.
+/// How long a registration must have gone unseen before [`is_fleeting`] can call it one.
+///
+/// **Twice the roster's refresh interval, and the factor is arithmetic rather than taste.**
+/// `identity` skips a roster write that would only restate a row younger than
+/// [`ROSTER_REFRESH_SECS`](crate::identity::ROSTER_REFRESH_SECS), so `last_seen` cannot say when a
+/// session was last *seen* — only when it was last *written*, which lags a touch by up to one
+/// interval. A row still within one interval of arriving was therefore not touched at any point
+/// two intervals or more after it: a touch then either writes, moving `last_seen` past the first
+/// interval, or is skipped because `last_seen` is already within one interval of it, which puts it
+/// past the first interval too. That is the strongest claim the columns support, and it is the one
+/// the rendered line makes — "seen once" would be false, because a busy first minute writes once.
+pub const FLEETING_AFTER_SECS: f64 = 2.0 * crate::identity::ROSTER_REFRESH_SECS;
+
+/// Whether a roster row is a registration rather than a session the layer could have served.
+///
+/// Three conditions, and each of the two beyond the first closes a way to misfile a real session:
+///
+/// - **Never written past its first refresh interval** — the condition that does the work, and
+///   whose meaning [`FLEETING_AFTER_SECS`] derives. A negative span is a clock that moved
+///   backwards between two writes; it is not fleeting, the direction that keeps the old count.
+/// - **Old enough for that to be about the past.** A row in its first two minutes has not had the
+///   chance to be refreshed, and a session running `amb memory status` as its first act would
+///   otherwise exclude itself.
+/// - **Never injected into.** A session that was injected entered D59's floor, and one opened and
+///   left idle looks exactly like a registration until its next turn — so injection settles it,
+///   and the receipt can never call a session it counted something it did not count.
+///
+/// Pure, so the rule is a truth table rather than a fixture (M27).
+pub fn is_fleeting(first_seen: f64, last_seen: f64, now: f64, injected: bool) -> bool {
+    !injected
+        && now - first_seen >= FLEETING_AFTER_SECS
+        && (0.0..crate::identity::ROSTER_REFRESH_SECS).contains(&(last_seen - first_seen))
+}
+
+/// Count [`Reach`] over the open window, as of `now`.
 ///
 /// **Scope visibility mirrors `visible_scopes` and the mirroring is the risk**, so it is named:
 /// a session sees its own project's notes plus any `#topic` or `@@` note. If that rule ever gains
 /// a fourth scope and this query does not, `in_scope` under-reports and the layer looks narrower
 /// than it is — the failure this whole struct exists to point at, one level down.
-pub fn reach(conn: &Connection, since: f64) -> Result<Reach> {
+pub fn reach(conn: &Connection, since: f64, now: f64) -> Result<Reach> {
     // **Two queries and the intersection in Rust, rather than one join.** A join would put
     // `agents.project` inside a statement that also names `notes`, and `notes.project` was
     // renamed to `scope` — `no_sql_statement_still_names_the_column_the_note_tables_dropped`
@@ -405,21 +450,41 @@ pub fn reach(conn: &Connection, since: f64) -> Result<Reach> {
         .iter()
         .any(|s| s.starts_with(crate::address::TOPIC_SIGIL) || s == crate::address::GLOBAL);
 
+    // Every session either lane has injected into, from its own statement for the reason the
+    // scopes query has one: it names a note table, and `agents.project` must not share it.
     let mut stmt = conn
-        .prepare("SELECT project FROM agents WHERE first_seen >= ?1")
+        .prepare("SELECT DISTINCT session FROM note_events WHERE event IN (?1, ?2)")
+        .map_err(sql("preparing the injected-sessions query"))?;
+    let injected: std::collections::HashSet<String> = stmt
+        .query_map(
+            params![Source::Session.event(), Source::File.event()],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(sql("reading the injected sessions"))?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(sql("reading an injected session"))?;
+
+    let mut stmt = conn
+        .prepare("SELECT id, project, first_seen, last_seen FROM agents WHERE first_seen >= ?1")
         .map_err(sql("preparing the arrivals query"))?;
-    let arrivals: Vec<String> = stmt
-        .query_map(params![since], |r| r.get::<_, String>(0))
+    let arrivals: Vec<(String, String, f64, f64)> = stmt
+        .query_map(params![since], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .map_err(sql("reading arrivals"))?
         .collect::<std::result::Result<_, _>>()
         .map_err(sql("reading an arrival"))?;
 
+    let (fleeting, sessions): (Vec<_>, Vec<_>) = arrivals
+        .into_iter()
+        .partition(|(id, _, first, last)| is_fleeting(*first, *last, now, injected.contains(id)));
     Ok(Reach {
-        arrived: arrivals.len(),
-        in_scope: arrivals
+        arrived: sessions.len(),
+        in_scope: sessions
             .iter()
-            .filter(|p| shared || scopes.contains(*p))
+            .filter(|(_, p, _, _)| shared || scopes.contains(p))
             .count(),
+        fleeting: fleeting.len(),
     })
 }
 
@@ -434,6 +499,22 @@ impl Reach {
                 "of {} session(s) that arrived, {} were in a scope holding any note \u{2014} the \
                  rest could not have been injected into whatever the corpus said",
                 self.arrived, self.in_scope
+            )
+        })
+    }
+
+    /// The population [`Reach::note`]'s two numbers exclude, or `None` when nothing was excluded.
+    ///
+    /// **Printed whether or not anything arrived**, which is why it is not part of `note`: a
+    /// window whose every registration was fleeting is the case where the exclusion explains the
+    /// most, and `note` is silent there.
+    pub fn fleeting_note(&self) -> Option<String> {
+        (self.fleeting > 0).then(|| {
+            format!(
+                "{} registration(s) are not counted as arrivals \u{2014} none was seen on the \
+                 board past its first {:.0} minutes, and none was injected into",
+                self.fleeting,
+                FLEETING_AFTER_SECS / 60.0
             )
         })
     }
@@ -2983,6 +3064,8 @@ mod tests {
     #[test]
     fn reach_counts_arrivals_the_corpus_could_have_reached() {
         let (_dir, conn) = board();
+        // Long after every arrival, so none is young enough for its age to decide anything.
+        const LATER: f64 = 10_000.0;
         let note = |scope: &str, kind: &str| {
             conn.execute(
                 "INSERT INTO notes (slug, kind, scope, vault_path, title, status, created,
@@ -2992,11 +3075,15 @@ mod tests {
             )
             .expect("insert note");
         };
+        // **Seen again after the refresh interval, so every arrival here is a session.** This
+        // fixture wrote `last_seen = first_seen` until M80, which is exactly the row
+        // `is_fleeting` excludes — so once that rule existed, these assertions would have gone on
+        // passing about scope while measuring nothing but the exclusion.
         let arrival = |id: &str, project: &str, at: f64| {
             conn.execute(
                 "INSERT INTO agents (id, name, project, cwd, pid, first_seen, last_seen)
-                 VALUES (?1, ?1, ?2, '/tmp', NULL, ?3, ?3)",
-                params![id, project, at],
+                 VALUES (?1, ?1, ?2, '/tmp', NULL, ?3, ?4)",
+                params![id, project, at, at + crate::identity::ROSTER_REFRESH_SECS],
             )
             .expect("insert agent");
         };
@@ -3009,10 +3096,11 @@ mod tests {
 
         // Nothing in the corpus: everything arrived, nothing was reachable.
         assert_eq!(
-            reach(&conn, 50.0).expect("reach"),
+            reach(&conn, 50.0, LATER).expect("reach"),
             Reach {
                 arrived: 3,
-                in_scope: 0
+                in_scope: 0,
+                fleeting: 0,
             },
             "the window excludes the earlier arrival, and an empty corpus reaches nobody"
         );
@@ -3020,10 +3108,11 @@ mod tests {
         // A note in one project reaches that project's arrivals only.
         note("nest", OBSERVATION);
         assert_eq!(
-            reach(&conn, 50.0).expect("reach"),
+            reach(&conn, 50.0, LATER).expect("reach"),
             Reach {
                 arrived: 3,
-                in_scope: 2
+                in_scope: 2,
+                fleeting: 0,
             }
         );
 
@@ -3031,10 +3120,11 @@ mod tests {
         // make an arrival count as reachable — the same partition `INJECTABLE` enforces (D86).
         note("elsewhere", CAPTURE);
         assert_eq!(
-            reach(&conn, 50.0).expect("reach"),
+            reach(&conn, 50.0, LATER).expect("reach"),
             Reach {
                 arrived: 3,
-                in_scope: 2
+                in_scope: 2,
+                fleeting: 0,
             },
             "a capture is never injected, so it reaches nobody"
         );
@@ -3042,10 +3132,11 @@ mod tests {
         // One note in a shared scope is visible from every project at once.
         note("#rust", DECISION);
         assert_eq!(
-            reach(&conn, 50.0).expect("reach"),
+            reach(&conn, 50.0, LATER).expect("reach"),
             Reach {
                 arrived: 3,
-                in_scope: 3
+                in_scope: 3,
+                fleeting: 0,
             },
             "a `#topic` note is in every session's visible scopes"
         );
@@ -3069,7 +3160,8 @@ mod tests {
         assert_eq!(
             Reach {
                 arrived: 0,
-                in_scope: 0
+                in_scope: 0,
+                fleeting: 0,
             }
             .note(),
             None
@@ -3078,6 +3170,7 @@ mod tests {
         let line = Reach {
             arrived: 49,
             in_scope: 13,
+            fleeting: 0,
         }
         .note()
         .expect("something arrived, so there is something to say");
@@ -3094,11 +3187,161 @@ mod tests {
         let equal = Reach {
             arrived: 5,
             in_scope: 5,
+            fleeting: 0,
         }
         .note()
         .expect("arrived");
         assert!(equal.contains("5 session(s) that arrived"), "{equal}");
         assert!(equal.contains("5 were in a scope"), "{equal}");
+    }
+
+    /// A registration is fleeting only when nothing about it was a session, and each way of being
+    /// one is its own row.
+    ///
+    /// **A presence row, then one row per condition flipped**, so deleting any of the three
+    /// reddens the row that names it (M27). The boundaries are where a relaxed operator survives:
+    /// `>=` against `>` on the age, and the half-open span. Built from the roster's interval
+    /// rather than from [`FLEETING_AFTER_SECS`], or a change to the derivation would move every
+    /// row with it and this table would agree with whatever it became.
+    #[test]
+    fn a_registration_is_fleeting_only_when_nothing_about_it_was_a_session() {
+        let r = crate::identity::ROSTER_REFRESH_SECS;
+        const NOW: f64 = 10_000.0;
+        let old = NOW - 2.0 * r - 1.0;
+        let edge = NOW - 2.0 * r;
+        let young = edge + 1.0;
+        // (what the row is, first_seen, last_seen, injected, fleeting)
+        let rows = [
+            (
+                "written once, long ago, never injected",
+                old,
+                old,
+                false,
+                true,
+            ),
+            (
+                "written twice inside the first interval",
+                old,
+                old + r - 1.0,
+                false,
+                true,
+            ),
+            (
+                "written again after the first interval",
+                old,
+                old + r,
+                false,
+                false,
+            ),
+            (
+                "injected into, then quiet: a session left idle",
+                old,
+                old,
+                true,
+                false,
+            ),
+            (
+                "young enough that it may yet be refreshed",
+                young,
+                young,
+                false,
+                false,
+            ),
+            ("exactly old enough", edge, edge, false, true),
+            (
+                "a clock that ran backwards between writes",
+                old,
+                old - 1.0,
+                false,
+                false,
+            ),
+        ];
+        for (what, first, last, injected, want) in rows {
+            assert_eq!(is_fleeting(first, last, NOW, injected), want, "{what}");
+        }
+    }
+
+    /// `reach` holds fleeting registrations out of both counts and publishes how many, against
+    /// the board.
+    ///
+    /// **Both injection lanes have a row**, because the exclusion's escape is "was injected into",
+    /// and a session reached only before a file is as much a session as one reached at its start.
+    /// Narrowing the query to either lane reddens. The out-of-scope phantom is what proves
+    /// `in_scope` is counted over sessions rather than over every registration.
+    #[test]
+    fn reach_holds_fleeting_registrations_out_of_both_counts_and_says_how_many() {
+        let (_dir, conn) = board();
+        const NOW: f64 = 10_000.0;
+        let r = crate::identity::ROSTER_REFRESH_SECS;
+        conn.execute(
+            "INSERT INTO notes (slug, kind, scope, vault_path, title, status, created, mtime,
+                                indexed_at)
+             VALUES ('n', ?1, 'nest', 'n', 't', ?2, 1.0, 1.0, 1.0)",
+            params![OBSERVATION, ACTIVE],
+        )
+        .expect("insert note");
+        let row = |id: &str, project: &str, first: f64, last: f64| {
+            conn.execute(
+                "INSERT INTO agents (id, name, project, cwd, pid, first_seen, last_seen)
+                 VALUES (?1, ?1, ?2, '/tmp', NULL, ?3, ?4)",
+                params![id, project, first, last],
+            )
+            .expect("insert agent");
+        };
+        let inject = |id: &str, source: Source| {
+            conn.execute(
+                "INSERT INTO note_events (session, kind, scope, slug, event, ts)
+                 VALUES (?1, ?2, 'nest', 'n', ?3, 101.0)",
+                params![id, OBSERVATION, source.event()],
+            )
+            .expect("insert injection");
+        };
+
+        row("worked", "nest", 100.0, 100.0 + r);
+        row("phantom-here", "nest", 100.0, 100.0);
+        row("phantom-there", "elsewhere", 100.0, 100.0);
+        row("idle", "nest", 100.0, 100.0);
+        inject("idle", Source::Session);
+        row("reading", "nest", 100.0, 100.0);
+        inject("reading", Source::File);
+        row("just-started", "elsewhere", NOW - 1.0, NOW - 1.0);
+
+        assert_eq!(
+            reach(&conn, 50.0, NOW).expect("reach"),
+            Reach {
+                arrived: 4,
+                in_scope: 3,
+                fleeting: 2,
+            },
+            "two phantoms held out; an injected session counts whichever lane reached it, and a \
+             session in its first minutes has not had the chance to be anything else"
+        );
+    }
+
+    /// The exclusion is disclosed exactly when something was excluded.
+    #[test]
+    fn the_fleeting_note_fires_only_when_something_was_held_out() {
+        let note = |fleeting| {
+            Reach {
+                arrived: 0,
+                in_scope: 0,
+                fleeting,
+            }
+            .fleeting_note()
+        };
+        for (n, fires) in [(0, false), (1, true), (66, true)] {
+            assert_eq!(note(n).is_some(), fires, "{n} held out");
+        }
+        let line = note(66).expect("something was held out");
+        assert!(line.contains("66 registration(s)"), "{line}");
+        // The duration is rendered from the roster's interval, and this pins what it renders to:
+        // a change to either constant has to be read in this sentence, not merely compiled.
+        assert!(line.contains("2 minutes"), "{line}");
+        assert!(
+            !line.contains("  "),
+            "a wrapped literal leaked its indentation: {line:?}"
+        );
+        crate::assert_rendered_shape("fleeting note", &line);
     }
 
     /// Silent in both cases where it would be noise, because a caveat on every receipt is one

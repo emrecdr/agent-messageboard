@@ -123,7 +123,14 @@ impl Status {
                 // unanswerable, and a reader of `one_term: 0` must be able to see why.
                 "terms_unrecorded": self.searches.terms_unrecorded,
             },
-            "reach": { "arrived": self.reach.arrived, "in_scope": self.reach.in_scope },
+            "reach": {
+                "arrived": self.reach.arrived,
+                "in_scope": self.reach.in_scope,
+                // The population both numbers exclude, for `browsed`'s reason: a consumer that
+                // gets the counts without it cannot tell an exclusion was made (M80).
+                "fleeting": self.reach.fleeting,
+                "fleeting_note": self.reach.fleeting_note(),
+            },
             "window_opened_at": self.window,
             "memory_hooks": hooks.as_str(),
             "verdict": self.receipt.verdict(hooks).as_str(),
@@ -320,6 +327,11 @@ pub fn render_status(
         if let Some(line) = st.reach.note() {
             let _ = writeln!(out, "  {line}");
         }
+        // Beneath the line whose numbers it qualifies, and outside its `if`: a window where every
+        // registration was fleeting leaves `note` silent, and that is when this explains most (M80).
+        if let Some(line) = st.reach.fleeting_note() {
+            let _ = writeln!(out, "  {line}");
+        }
     }
     // D59's standing verdict, printed at every stage including "not yet" — a condition that only
     // becomes visible once it fires is one nobody can plan around (D54, D58).
@@ -497,7 +509,11 @@ pub fn status(conn: &Connection, since: Option<f64>) -> Result<Status> {
             None => PhaseReceipts::default(),
         },
         searches: searches(conn, since)?,
-        reach: reach(conn, window_start(conn, INJECTION_WINDOW)?.unwrap_or(0.0))?,
+        reach: reach(
+            conn,
+            window_start(conn, INJECTION_WINDOW)?.unwrap_or(0.0),
+            crate::db::now()?,
+        )?,
         window: window_start(conn, INJECTION_WINDOW)?,
     })
 }
@@ -1079,6 +1095,7 @@ mod tests {
             reach: Reach {
                 arrived: 0,
                 in_scope: 0,
+                fleeting: 0,
             },
             window: None,
         }
@@ -1727,6 +1744,9 @@ mod tests {
 
         // Something to exclude, so `browse_note` fires. Same reason as the two lines above.
         st.searches.browsed = 3;
+        // And so `fleeting_note` does. Nothing arrived, which is the case it is printed outside
+        // `Reach::note` for: that line is silent here, so only this one can carry the exclusion.
+        st.reach.fleeting = 2;
 
         // Each must actually fire in this fixture, or the loop below asserts over nothing — the
         // defect M17 catalogues, and the one this session committed once already.
@@ -1736,7 +1756,7 @@ mod tests {
         // problem arriving inside the test written to solve it: the second loop was added for
         // `unreachable_note` without the first loop's message, and a third would have been added
         // here for `browse_note`. One loop over a path cannot drift from itself.
-        let caveats: [(&[&str], &str, String); 5] = [
+        let caveats: [(&[&str], &str, String); 6] = [
             (
                 &["receipt"],
                 "lane_caveat",
@@ -1770,6 +1790,13 @@ mod tests {
                 st.searches
                     .browse_note()
                     .expect("the fixture excludes browses, so the exclusion must be disclosed"),
+            ),
+            (
+                &["reach"],
+                "fleeting_note",
+                st.reach.fleeting_note().expect(
+                    "the fixture excludes registrations, so the exclusion must be disclosed",
+                ),
             ),
         ];
 
@@ -1884,6 +1911,7 @@ mod tests {
             reach: Reach {
                 arrived: 0,
                 in_scope: 0,
+                fleeting: 0,
             },
             window: None,
         }

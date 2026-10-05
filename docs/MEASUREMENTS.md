@@ -5468,3 +5468,103 @@ descending — monotone under the exchange. Separating them needs `(2, 1)` ranke
 which is the only shape the two spellings order differently. **That is M77's finding recurring
 inside the test written two days after it**: a fixture that reaches the right branch on numbers
 where both operators agree.
+
+## M80 · Three of every four "arrivals" were registrations, and every session the layer could reach, it did
+
+**2026-10-06, the real board, read-only**, by two instruments that agree: a Python replica of the
+rule, and the built binary against a copy of the board.
+
+### The premise this corrects
+
+On 2026-10-05 the closing finding of the previous round was that both injection lanes had last
+fired 25 days earlier **while agent arrivals continued at 2-5 a day**, and that the receipt could
+not tell "memory was off in that session" from "that session's project had no notes". The
+proposed fix was to separate those two.
+
+Validated before building, and **the premise did not survive**. The second half was already
+separated — `Reach::in_scope` is exactly "this session's project had notes". And the arrivals were
+not sessions:
+
+| over the window opened 2026-08-29 | value |
+|---|---|
+| roster rows written | **82** |
+| …never written past their first minute, never injected into | **66** |
+| …of those, with no read, send, claim, note event or search at all | **61** |
+| sessions that arrived (the 16 left) | **16** |
+| …in a scope holding any note | **2** |
+| …of those, injected into | **2** |
+| sessions that arrived since 2026-09-11 | **6**, all in projects with no notes |
+
+**So every session that arrived where a note could reach it was injected into.** The silence is the
+absence of *fresh* in-scope sessions: the six since 09-11 worked in `adk*` and `anamorph`, which
+hold no notes, and the sessions working this repository are resumed, which write no injection row
+(D95). "2-5 arrivals a day" was 24 registrations against 6 sessions.
+
+### What the registrations are, and how much of that is inference
+
+**Measured:** 53 of the 62 that fall inside herdr's log land within 10 s after a herdr event
+recording a `claude` process starting in a pane, two at a time. This session's own
+`claude --resume` (pid 95833, 01:00:28) was preceded by a `claude` process at 01:00:25 and by two
+registrations at 01:00:26 and 01:00:28; a peer's fresh launch on 09-05 (pid 39838, 01:26:19 — the
+pid on that peer's own roster row) by two at 01:26:17 and 01:26:18. No transcript exists for any of
+them anywhere under `~/.claude`. Of the 9 outside herdr's window of evidence, 4 are sub-second
+headless sessions in a temporary directory (project `T`), 1 is a hand-run `AMB_AGENT` probe, and
+2 pairs match `claude` processes started outside herdr.
+
+**Measured, and what refutes "memory off":** the `SessionStart` memory hook takes **20-50 ms** and
+wrote 8 rows on **5 of 5** timed runs against a copy, and in both launches named above the main
+session *was* injected into — so memory was on in that environment. **Inferred, not established:**
+the registrations come through an event the bus hook handles and the memory hook does not, or one
+cut off before the memory hook finishes. Which, and what in the launch fires it, is not known.
+
+### Why the instrument could not see it
+
+Question 1 of the ratio rule, in its "where to look" form: one unit of `arrived` was *a roster row
+was written*, while the sentence printed beside it said *a session arrived*. The row is written by
+whatever fires a hook, and nothing about it said whether a session followed. D148's own table —
+"49 arrived, 13 in scope" — counted the same rows, so the layer read as **narrow because sessions
+were missed** when it was narrow because sessions were few.
+
+### The rule, and the strongest claim the columns support
+
+`memory::is_fleeting`: never written past its first refresh interval, at least two intervals old,
+and never injected into by either lane. Held out of `arrived` and `in_scope`; the count is
+published beside them and in `--json` (`reach.fleeting`, `reach.fleeting_note`), the same
+exclude-and-disclose move as `browsed` (M78).
+
+**"Seen once" would be false, and the rendered sentence does not say it.** `identity` skips a
+roster write that would only restate a row younger than `ROSTER_REFRESH_SECS`, so a busy first
+minute writes once. What the columns do support is that a row never written past its first
+interval was **not seen two intervals after it registered** — a later touch either writes, or is
+skipped because `last_seen` is already within one interval of it, and either puts `last_seen` past
+the first interval. `FLEETING_AFTER_SECS` is that factor of two, derived rather than chosen, and
+the sentence renders its duration from it.
+
+The other two conditions each close a way to misfile a real session: one still in its first two
+minutes has not had the chance to be refreshed, and one injected into entered D59's floor — a
+session opened and left idle looks exactly like a registration until its next turn.
+
+### What this changes and what it does not
+
+**No verdict moves.** D59 counts injected sessions, never arrivals, and no fleeting row has ever
+been injected into. `Reach` was reported rather than acted on and still is.
+
+**It changes what D148's dated condition would be read against.** D148 says that if the floor of 30
+is not met by 2026-11-15, the floor should be restated against in-scope arrivals. That number is
+now **2 in 37 days**, not 13 in 11 — the restatement would have been calibrated against
+registrations. Not acted on: the condition is dated and is the user's to call.
+
+### Fifteen hand-mutations, fifteen red
+
+Run on a private `CARGO_TARGET_DIR`, because another project's `cargo mutants` was running on the
+machine at the time and a shared target directory is what voids a result (M17). Every condition of
+`is_fleeting`, each injection lane, both counts' arithmetic, the note's guard, and all four
+places the result is wired into `status` — the `now` it is given, the human line, the JSON count
+and the JSON sentence — reddened at least one test.
+
+**Three were caught only by the end-to-end test**: passing `0.0` for `now`, and dropping either JSON
+field. Every library test passes its clock by hand, so the one argument the binary supplies was
+invisible to all of them — M20's outermost layer, and the reason that test exists. And the existing
+`reach_counts_arrivals_the_corpus_could_have_reached` went red under one of them too: its fixture
+had written `last_seen = first_seen` for every arrival, which is precisely the row now excluded, so
+before it was repaired it would have gone on asserting scope while measuring the exclusion.

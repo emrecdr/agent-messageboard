@@ -1306,6 +1306,51 @@ fn recall_leads_with_the_note_the_query_is_about_rather_than_the_newest_one() {
     );
 }
 
+/// A registration nobody returned to is held out of the reach, through the shipped binary.
+///
+/// **Every library test of this passes `now` by hand, so the one argument none of them can see is
+/// the one `status` supplies** (M20, M80). Handing `reach` the window's start, or zero, would make
+/// every registration look too young to call and the exclusion would never fire — with the whole
+/// library suite green, because its clock is whatever the test said it was.
+#[test]
+fn status_holds_a_registration_nobody_returned_to_out_of_the_arrivals() {
+    let b = Board::new();
+    // The session asking registered milliseconds ago. It is young, so it is counted rather than
+    // held out — which is the presence row: an exclusion that swallowed everything would fail here.
+    observe(
+        &b,
+        "uuid-a",
+        "a note",
+        "src/zoo.rs",
+        "so there is a corpus to be in scope of",
+    );
+    let ten_minutes_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs_f64()
+        - 600.0;
+    b.sqlite()
+        .execute(
+            "INSERT INTO agents (id, name, project, cwd, pid, first_seen, last_seen)
+             VALUES ('phantom', 'phantom', 'nest', '/tmp', NULL, ?1, ?1)",
+            [ten_minutes_ago],
+        )
+        .expect("a registration the board never saw again");
+
+    let st = b.mem_json("uuid-a", &["memory", "status"]);
+    assert_eq!(st["reach"]["fleeting"], 1, "{st}");
+    assert_eq!(
+        st["reach"]["arrived"], 1,
+        "the session asking still arrived: {st}"
+    );
+    assert!(
+        st["reach"]["fleeting_note"]
+            .as_str()
+            .is_some_and(|l| l.contains("1 registration(s)")),
+        "the exclusion must be disclosed, not only made: {st}"
+    );
+}
+
 #[test]
 fn the_cross_repo_query_puts_foreign_answers_first() {
     // The one capability no per-repo tool has. Foreign first here and local first in injection,
