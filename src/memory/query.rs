@@ -388,10 +388,13 @@ fn note_score(n: &IndexedNote, vault: &Path, terms: &[String]) -> Option<(usize,
     // because a title match never needed the file and must not start needing it here.
     let text = std::fs::read_to_string(vault.join(&n.vault_path))
         .unwrap_or_else(|_| n.excerpt.clone().unwrap_or_default());
-    // Folded once and asked twice. Going through `text_matches` and then `relevance` would fold
-    // every body a second time, which measured as the whole of this change's cost.
-    let (title, body) = haystacks(&n.title, &text);
-    present(&title, &body, terms).then(|| score(&title, &body, terms))
+    // **Through the two public functions, each folding the note again, and the duplication is
+    // deliberate.** Folding once and asking a private pair instead left `text_matches` and
+    // `relevance` with no production caller at all — every D136 pin asserting a rule the binary
+    // did not run, which is D84's finding and exactly what `find_unread_fields.py` reported. The
+    // saving it bought was below the noise floor of the harness that measured it (M79), so the
+    // trade was a real seam for an unmeasurable gain.
+    text_matches(&n.title, &text, terms).then(|| relevance(&n.title, &text, terms))
 }
 
 /// Whether a note answers a query: **every term present, anywhere in its title or body** (D136).
@@ -416,32 +419,23 @@ fn note_score(n: &IndexedNote, vault: &Path, terms: &[String]) -> Option<(usize,
 /// out of the header, so widening the haystack does not reopen that door.
 pub fn text_matches(title: &str, file_text: &str, terms: &[String]) -> bool {
     let (title, body) = haystacks(title, file_text);
-    present(&title, &body, terms)
-}
-
-/// The two haystacks a query is matched against, folded once.
-///
-/// **One lowercasing, because the hot path needs both answers from it.** `note_score` asks for
-/// membership and then for a rank, and each used to fold the whole note text itself — two
-/// allocations of every body, per note, for a hundred notes on a saturating query. Measured at
-/// `+2.2 ms`; this is what spends it once.
-fn haystacks(title: &str, file_text: &str) -> (String, String) {
-    let body = split_frontmatter(file_text).map_or(file_text, |(_, body)| body);
-    (title.to_lowercase(), body.to_lowercase())
-}
-
-/// D136's rule, over folded haystacks: **every term present, in the title or the body.**
-///
-/// **Two `contains` calls rather than one over `"{title}\n{body}"`, and they are equivalent.** A
-/// term can never contain whitespace — `text::search_terms` is `split_whitespace()` — so no term
-/// can straddle the newline the concatenation used to introduce, and the disjunction asks exactly
-/// what the joined haystack asked. That premise is load-bearing and therefore pinned by
-/// `a_term_can_never_span_the_two_haystacks`: if the splitter ever yields a term with a space in
-/// it, this becomes a silent narrowing rather than a refactor.
-fn present(title: &str, body: &str, terms: &[String]) -> bool {
     terms
         .iter()
         .all(|t| title.contains(t.as_str()) || body.contains(t.as_str()))
+}
+
+/// The two haystacks a query is matched against: the title, and the body past the frontmatter.
+///
+/// **Shared so the two rules cannot disagree about what a body is**, which is all this does. It
+/// is not an optimisation: [`text_matches`] and [`relevance`] each call it, so a matched note is
+/// folded twice, and that was measured and deliberately accepted. Folding once instead meant
+/// giving both rules a private implementation and leaving the public pair with no production
+/// caller — every D136 pin then asserting code the binary did not run (D84). M79 records the
+/// reversal and the measurement that made it cheap: the saving was below the noise floor of the
+/// harness that found it.
+fn haystacks(title: &str, file_text: &str) -> (String, String) {
+    let body = split_frontmatter(file_text).map_or(file_text, |(_, body)| body);
+    (title.to_lowercase(), body.to_lowercase())
 }
 
 /// How many matches to read before ranking, as a multiple of the caller's limit.
@@ -496,11 +490,6 @@ const OCCURRENCE_CAP: usize = 8;
 /// the shell and this is the decision.
 pub fn relevance(title: &str, file_text: &str, terms: &[String]) -> (usize, usize, usize) {
     let (title, body) = haystacks(title, file_text);
-    score(&title, &body, terms)
-}
-
-/// [`relevance`]'s arithmetic over haystacks already folded, so the hot path folds once.
-fn score(title: &str, body: &str, terms: &[String]) -> (usize, usize, usize) {
     let in_title = terms.iter().filter(|t| title.contains(t.as_str())).count();
     let in_body = terms.iter().filter(|t| body.contains(t.as_str())).count();
     let occurrences = terms

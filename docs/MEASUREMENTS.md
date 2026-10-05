@@ -5437,11 +5437,19 @@ slowest thing `recall` already did.
 ### What this does not claim
 
 Folding the haystacks once rather than twice — `note_score` asked `text_matches` and then
-`relevance`, each lowercasing the whole body — is **strictly less work and below this harness's
+`relevance`, each lowercasing the whole body — was **strictly less work and below this harness's
 noise floor**. Round one put it at 8.3 -> 7.8 median and round two at 5.9 -> 6.4, which is a
-contradiction, not an improvement. It is kept because doing the same allocation twice per note is
-wrong on its own terms, not because it was measured to help. Quoting the 8.3 -> 7.8 figure would
-have been this file's two recorded single-noisy-run errors for a third time.
+contradiction, not an improvement. Quoting the 8.3 -> 7.8 figure would have been this file's two
+recorded single-noisy-run errors for a third time.
+
+**And it was reverted, for a reason the measurement is what settles.** Folding once required
+`note_score` to call a private pair instead of the two public functions, which left
+`text_matches` and `relevance` with **zero production callers** — so every D136 pin, and every
+test written for the ranking in this same round, asserted against code the binary no longer ran.
+`find_unread_fields.py` said so on the first gate run after the change, in the arm D84 was written
+about. A real seam traded for a gain measured at nothing is a bad trade whichever way the number
+had come out; having the number made it an easy call rather than a judgement one. The shared
+`haystacks` helper stays, because one definition of "what a body is" is worth having on its own.
 
 The `--version` floor is unchanged at 2.8-3.1 ms, so the figures README publishes for startup are
 untouched.
