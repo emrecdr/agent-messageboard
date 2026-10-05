@@ -1253,6 +1253,59 @@ fn a_failure_in_a_skipped_tool_is_not_worth_a_note() {
     assert_eq!(b.mem_json("uuid-a", &["memory", "recall"])["count"], 0);
 }
 
+/// **The best match leads, and it is the oldest note in the fixture on purpose.**
+///
+/// `recall` ordered by `(kind = capture), (status = 'active') DESC, created DESC` and nothing
+/// else, so the first `--limit` matches were the *newest* matches rather than the best ones. On
+/// the real board 80 of 240 machine queries returned exactly the cap — a third of them were a
+/// recency slice of a larger match set, with no way for the caller to say which rows mattered.
+///
+/// The fixture is built so that recency and relevance disagree: the note actually *about*
+/// pangolins is written first and is therefore last under the old ordering. A `--limit 1` is what
+/// makes the assertion sharp — under recency it returns "another unrelated note", and no ordering
+/// assertion over a full result set would fail as loudly.
+///
+/// Driven through the binary rather than through `search`, because `search` has no unit test and
+/// the ordering is what a person receives. M20: the layer to suspect is the outermost one.
+#[test]
+fn recall_leads_with_the_note_the_query_is_about_rather_than_the_newest_one() {
+    let b = Board::new();
+    observe(
+        &b,
+        "uuid-a",
+        "PANGOLIN husbandry",
+        "src/zoo.rs",
+        "everything worth knowing",
+    );
+    observe(
+        &b,
+        "uuid-a",
+        "an unrelated note",
+        "src/zoo.rs",
+        "we saw a pangolin once",
+    );
+    observe(
+        &b,
+        "uuid-a",
+        "another unrelated note",
+        "src/zoo.rs",
+        "a pangolin was mentioned",
+    );
+
+    let all = b.mem_json("uuid-a", &["memory", "recall", "pangolin"]);
+    assert_eq!(all["count"], 3, "membership is unchanged: {all}");
+    assert_eq!(
+        all["notes"][0]["title"], "PANGOLIN husbandry",
+        "the titled note leads despite being the oldest: {all}"
+    );
+
+    let one = b.mem_json("uuid-a", &["memory", "recall", "pangolin", "--limit", "1"]);
+    assert_eq!(
+        one["notes"][0]["title"], "PANGOLIN husbandry",
+        "and a limit of one returns the best match, not the newest: {one}"
+    );
+}
+
 #[test]
 fn the_cross_repo_query_puts_foreign_answers_first() {
     // The one capability no per-repo tool has. Foreign first here and local first in injection,

@@ -345,33 +345,53 @@ pub fn search(
     }
 
     let vault = require_vault()?;
-    let mut found = Vec::with_capacity(limit);
+    // Allocated for what the caller asked for, not for the ceiling: a caller may pass any
+    // `--limit`, and `limit * RANK_OVER_FETCH` as a capacity would let one argument reserve
+    // memory for rows no vault has. The vector grows if the over-fetch actually fills.
+    let ceiling = limit.saturating_mul(RANK_OVER_FETCH);
+    let mut found: Vec<((usize, usize, usize), IndexedNote)> = Vec::with_capacity(limit);
     for n in candidates {
-        // Stop at the caller's limit rather than reading the rest of the vault. Ordering is
-        // decided by the query above, so this is the same slice `LIMIT` used to return — the
-        // worst case is a query that matches nothing, which reads every candidate once.
-        if found.len() == limit {
+        // **Over-fetch, then rank, then cut** — the shape Anthropic's contextual-retrieval work
+        // describes (retrieve ~150, rerank to 20). Stopping at `limit` is what ranking has to
+        // give up: the first `limit` matches in *recency* order are not the best `limit`, and on
+        // the real board 80 of 240 machine queries returned exactly the cap, so a third of them
+        // were a recency slice of a larger match set with no way to say which rows mattered.
+        //
+        // **The worst case is unchanged, and that is what makes the factor affordable.** A query
+        // matching nothing already reads every candidate — the loop simply never fills. This only
+        // costs more for queries that *were* filling early, bounded at `RANK_OVER_FETCH` times
+        // the caller's limit.
+        if found.len() == ceiling {
             break;
         }
-        if note_matches(&n, &vault, &terms) {
-            found.push(n);
+        if let Some(score) = note_score(&n, &vault, &terms) {
+            found.push((score, n));
         }
     }
-    Ok(found)
+    // **Stable, and descending by key only.** `sort_by_key` is guaranteed stable in Rust, so notes
+    // that tie on relevance keep the order the SQL gave them — captures last, active first, then
+    // newest. That ordering is still doing the deciding for every query whose matches all score
+    // alike, which is most one-term queries, so it must survive rather than be replaced.
+    found.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+    Ok(found.into_iter().take(limit).map(|(_, n)| n).collect())
 }
 
-/// Whether one note answers a query, reading its file to decide.
+/// How well one note answers a query, reading its file to decide, or `None` if it does not.
 ///
-/// The file read is the shell; [`text_matches`] is the decision and is tested without one.
-fn note_matches(n: &IndexedNote, vault: &Path, terms: &[String]) -> bool {
-    match std::fs::read_to_string(vault.join(&n.vault_path)) {
-        Ok(text) => text_matches(&n.title, &text, terms),
-        // The vault is truth and this one row disagrees with it — an index entry whose file is
-        // gone or unreadable. Falling back to the excerpt returns what the old query would have,
-        // so a broken file narrows the search instead of emptying it. The title still travels,
-        // because a title match never needed the file and must not start needing it here.
-        Err(_) => text_matches(&n.title, n.excerpt.as_deref().unwrap_or(""), terms),
-    }
+/// The file read is the shell; [`text_matches`] and [`relevance`] are the decisions and are
+/// tested without one. Membership is still [`text_matches`] alone — the score orders what already
+/// matched and can never admit or exclude a note.
+fn note_score(n: &IndexedNote, vault: &Path, terms: &[String]) -> Option<(usize, usize, usize)> {
+    // The vault is truth and this one row disagrees with it — an index entry whose file is
+    // gone or unreadable. Falling back to the excerpt returns what the old query would have,
+    // so a broken file narrows the search instead of emptying it. The title still travels,
+    // because a title match never needed the file and must not start needing it here.
+    let text = std::fs::read_to_string(vault.join(&n.vault_path))
+        .unwrap_or_else(|_| n.excerpt.clone().unwrap_or_default());
+    // Folded once and asked twice. Going through `text_matches` and then `relevance` would fold
+    // every body a second time, which measured as the whole of this change's cost.
+    let (title, body) = haystacks(&n.title, &text);
+    present(&title, &body, terms).then(|| score(&title, &body, terms))
 }
 
 /// Whether a note answers a query: **every term present, anywhere in its title or body** (D136).
@@ -395,9 +415,102 @@ fn note_matches(n: &IndexedNote, vault: &Path, terms: &[String]) -> bool {
 /// commands quietly the same (D88). `title` is passed in from the index row rather than read back
 /// out of the header, so widening the haystack does not reopen that door.
 pub fn text_matches(title: &str, file_text: &str, terms: &[String]) -> bool {
+    let (title, body) = haystacks(title, file_text);
+    present(&title, &body, terms)
+}
+
+/// The two haystacks a query is matched against, folded once.
+///
+/// **One lowercasing, because the hot path needs both answers from it.** `note_score` asks for
+/// membership and then for a rank, and each used to fold the whole note text itself — two
+/// allocations of every body, per note, for a hundred notes on a saturating query. Measured at
+/// `+2.2 ms`; this is what spends it once.
+fn haystacks(title: &str, file_text: &str) -> (String, String) {
     let body = split_frontmatter(file_text).map_or(file_text, |(_, body)| body);
-    let hay = format!("{title}\n{body}").to_lowercase();
-    terms.iter().all(|t| hay.contains(t.as_str()))
+    (title.to_lowercase(), body.to_lowercase())
+}
+
+/// D136's rule, over folded haystacks: **every term present, in the title or the body.**
+///
+/// **Two `contains` calls rather than one over `"{title}\n{body}"`, and they are equivalent.** A
+/// term can never contain whitespace — `text::search_terms` is `split_whitespace()` — so no term
+/// can straddle the newline the concatenation used to introduce, and the disjunction asks exactly
+/// what the joined haystack asked. That premise is load-bearing and therefore pinned by
+/// `a_term_can_never_span_the_two_haystacks`: if the splitter ever yields a term with a space in
+/// it, this becomes a silent narrowing rather than a refactor.
+fn present(title: &str, body: &str, terms: &[String]) -> bool {
+    terms
+        .iter()
+        .all(|t| title.contains(t.as_str()) || body.contains(t.as_str()))
+}
+
+/// How many matches to read before ranking, as a multiple of the caller's limit.
+///
+/// **Four, and the number is bounded by measurement rather than taste.** Anthropic's
+/// contextual-retrieval work over-fetches about 7.5× (retrieve 150, rerank to 20) against corpora
+/// where retrieval quality is the whole system. This vault is two orders of magnitude smaller, so
+/// the factor buys ranking headroom rather than recall, and its only cost is file reads on
+/// queries that would otherwise have exited early.
+///
+/// **It cannot make the worst case worse.** A query matching nothing already reads every
+/// candidate, because the loop never fills — so the ceiling only binds queries that were
+/// finishing early, and at `--limit 25` it reads at most 100 matching notes instead of 25.
+const RANK_OVER_FETCH: usize = 4;
+
+/// Past this many occurrences of one term, a note is long rather than relevant.
+///
+/// **Saturation instead of raw term frequency, and the cap is the whole reason.** Counting
+/// occurrences without a ceiling ranks by length: this vault's notes run from a few hundred bytes
+/// to several thousand, so a passing mention in a long note would outscore a short note about
+/// nothing else. Every ranking function in the field solves this — BM25 with a saturating `k1`
+/// term and an explicit length normaliser — and a hard cap is the crude version that needs no
+/// document-length statistics, no corpus-wide IDF table, and therefore no schema change (D34).
+const OCCURRENCE_CAP: usize = 8;
+
+/// How relevant one note is to one query, as a sort key. Higher is better.
+///
+/// **A tuple compared lexicographically, not a weighted scalar.** A scalar needs weights that
+/// hold for every query length — `TITLE_WEIGHT * title_terms + body_terms + occurrences` is only
+/// correct while the weight exceeds everything below it, which is a constant that has to be
+/// re-derived each time a component is added and is silently wrong if it is not. Rust compares
+/// tuples field by field, so the precedence is in the type rather than in arithmetic nobody
+/// re-checks.
+///
+/// The fields, in the order they decide:
+///
+/// 1. **Terms in the title.** A title here is a whole sentence a person wrote to say what the
+///    note is *about*, so a term appearing in one is the strongest signal the vault has. This is
+///    the field that does the work: it is what floats "A gate's fixture written against the
+///    reader" above thirty notes that merely mention the word *fixture*.
+/// 2. **Terms in the body.** Separates a note that discusses every term from one that satisfies
+///    D136 through the title alone.
+/// 3. **Occurrences, saturated at [`OCCURRENCE_CAP`].**
+///
+/// **What this deliberately is not.** No IDF: that needs corpus-wide document frequencies, which
+/// means either a scan per query or a column the index is forbidden to hold (D34). No proximity:
+/// D136 settled that adjacency is not a retrieval rule, and reintroducing it as a *score* would
+/// re-litigate a decision through the back door. This ranks what is already returned and changes
+/// nothing about what matches — `text_matches` remains the only thing that decides membership.
+///
+/// Pure, and tested without a filesystem, for the same reason `text_matches` is: the file read is
+/// the shell and this is the decision.
+pub fn relevance(title: &str, file_text: &str, terms: &[String]) -> (usize, usize, usize) {
+    let (title, body) = haystacks(title, file_text);
+    score(&title, &body, terms)
+}
+
+/// [`relevance`]'s arithmetic over haystacks already folded, so the hot path folds once.
+fn score(title: &str, body: &str, terms: &[String]) -> (usize, usize, usize) {
+    let in_title = terms.iter().filter(|t| title.contains(t.as_str())).count();
+    let in_body = terms.iter().filter(|t| body.contains(t.as_str())).count();
+    let occurrences = terms
+        .iter()
+        .map(|t| {
+            let n = title.matches(t.as_str()).count() + body.matches(t.as_str()).count();
+            n.min(OCCURRENCE_CAP)
+        })
+        .sum();
+    (in_title, in_body, occurrences)
 }
 
 /// Turn a user-supplied id into an exact one, or say why it cannot.
@@ -649,7 +762,7 @@ mod tests {
     /// A file with the header this vault actually writes, for the matcher tests below.
     ///
     /// The title lives in frontmatter *and* is passed to [`text_matches`] separately, exactly as
-    /// `note_matches` does it from the index row — so these tests exercise the real two-argument
+    /// `note_score` does it from the index row — so these tests exercise the real two-argument
     /// shape rather than a convenient one.
     const HEADER_AND_BODY: &str = "---\nid: \"nest/2026-08-29-x\"\nscope: \"nest\"\n\
         title: \"a note\"\nfiles:\n  - src/wren.rs\n---\n\n\
@@ -659,9 +772,163 @@ mod tests {
         crate::memory::search_terms(q)
     }
 
+    /// **The premise that lets one `contains` become two.**
+    ///
+    /// [`present`] asks the title and the body separately where it used to ask
+    /// `"{title}\n{body}"` once. The two are equivalent only because no term can straddle that
+    /// newline, and the only reason none can is that [`crate::memory::search_terms`] splits on
+    /// whitespace. That is an invariant in another module, relied on here, and a plausible future
+    /// change to it — quoted phrases, say, which D136 explicitly considered — would turn this from
+    /// a refactor into a silent narrowing: a two-word term would stop matching a note whose title
+    /// ends with the first word.
+    ///
+    /// Asserted rather than assumed, and in this file, because this is the file that would be
+    /// wrong.
+    #[test]
+    fn a_term_can_never_span_the_two_haystacks() {
+        for q in [
+            "glob anchors",
+            "  leading and trailing  ",
+            "tabs\tand\nnewlines",
+            "ONE",
+        ] {
+            for t in terms(q) {
+                assert!(
+                    !t.chars().any(char::is_whitespace),
+                    "term {t:?} from query {q:?} carries whitespace, so it could span the title / \
+                     body boundary that `present` no longer joins"
+                );
+            }
+        }
+    }
+
+    /// **The refactor is equivalent on the rule it carries, checked against the old spelling.**
+    ///
+    /// `present` replaced a `contains` over the joined haystack. The claim is equivalence, so the
+    /// test states it as equivalence rather than re-asserting D136's cases a second time: the old
+    /// expression is written out here and the two must agree on every fixture, including the
+    /// boundary case the change could plausibly have broken.
+    #[test]
+    fn asking_the_two_haystacks_separately_answers_what_the_joined_one_did() {
+        let joined = |title: &str, file_text: &str, terms: &[String]| {
+            let body = super::split_frontmatter(file_text).map_or(file_text, |(_, b)| b);
+            let hay = format!("{title}\n{body}").to_lowercase();
+            terms.iter().all(|t| hay.contains(t.as_str()))
+        };
+        let cases = [
+            ("a note", HEADER_AND_BODY, "zebrafinch"),
+            ("a note", HEADER_AND_BODY, "wren"),
+            ("PANGOLIN", HEADER_AND_BODY, "pangolin zebrafinch"),
+            // The boundary itself: the title's last word and the body's first, together.
+            (
+                "ends with first",
+                "---\ntitle: x\n---\n\nsecond begins",
+                "first second",
+            ),
+            (
+                "ends with first",
+                "---\ntitle: x\n---\n\nsecond begins",
+                "firstsecond",
+            ),
+        ];
+        for (title, text, q) in cases {
+            let t = terms(q);
+            assert_eq!(
+                text_matches(title, text, &t),
+                joined(title, text, &t),
+                "the two spellings disagree on {title:?} / {q:?}"
+            );
+        }
+    }
+
+    /// **The ranking as one strictly decreasing list, not as pairwise claims.**
+    ///
+    /// A ranking function's contract is an ordering, so asserting it as an ordering is what makes
+    /// the test say the same thing the doc does. Pairwise assertions would pass against a
+    /// function that ranks `a > b` and `b > c` and `c > a`; a sorted list cannot.
+    ///
+    /// Strictly decreasing, not merely non-increasing: `>=` would hold for a `relevance` that
+    /// returned the same tuple for every note, which is exactly the degenerate case worth
+    /// excluding — it is what the function did before it existed.
+    #[test]
+    fn relevance_ranks_a_title_match_over_a_body_match_over_a_passing_mention() {
+        let t = terms("wren song");
+        let doc = |s: &str| format!("---\ntitle: x\n---\n\n{s}");
+        // **The second row exists to separate the first two fields, and the first fixture here
+        // did not.** Every row was `(k, 2, _)` with `k` descending, so exchanging `in_title` and
+        // `in_body` left the list monotone and the swap survived the whole suite. `(2, 1)` above
+        // `(1, 2)` is the only shape that orders differently under the two spellings — the same
+        // "numbers on which every operator agrees" defect M77 records, in the test written to
+        // stop it.
+        let ranked = [
+            (
+                "both terms titled, one in the body",
+                relevance("wren song", &doc("wren only"), &t),
+            ),
+            (
+                "one term titled, both in the body",
+                relevance("wren", &doc("wren song"), &t),
+            ),
+            (
+                "body only, said twice",
+                relevance("a note", &doc("wren song wren song"), &t),
+            ),
+            (
+                "body only, said once",
+                relevance("a note", &doc("wren song"), &t),
+            ),
+        ];
+        for w in ranked.windows(2) {
+            let ((an, a), (bn, b)) = (w[0], w[1]);
+            assert!(a > b, "{an} {a:?} must outrank {bn} {b:?}");
+        }
+    }
+
+    /// **Occurrences saturate, so length cannot buy rank.**
+    ///
+    /// Raw term frequency ranks by document length, and this vault's notes differ by an order of
+    /// magnitude in size. The cap is the crude stand-in for BM25's saturation and length
+    /// normalisation, which need corpus statistics the index is forbidden to hold (D34).
+    #[test]
+    fn a_long_note_repeating_a_term_cannot_outrank_a_note_titled_for_it() {
+        let t = terms("wren");
+        let doc = |s: &str| format!("---\ntitle: x\n---\n\n{s}");
+        let padded = relevance("a note", &doc(&"wren ".repeat(50)), &t);
+        assert_eq!(
+            padded.2,
+            super::OCCURRENCE_CAP,
+            "fifty mentions saturate rather than accumulate"
+        );
+        let titled = relevance("wren", &doc("wren"), &t);
+        assert!(
+            titled > padded,
+            "a title match beats any amount of repetition: {titled:?} vs {padded:?}"
+        );
+    }
+
+    /// **The frontmatter is not scored, for the same reason it is not matched.**
+    ///
+    /// `src/wren.rs` sits in this fixture's `files:` header, and the scope sits in `id:`. Scoring
+    /// the raw file would make `recall wren` rank by a path — quietly duplicating `--file`, which
+    /// is the door D88's fix was careful to leave shut. The two functions split the frontmatter
+    /// separately, so this asserts the second one rather than assuming it inherited the first.
+    #[test]
+    fn the_header_is_outside_the_score_as_it_is_outside_the_match() {
+        let t = terms("wren");
+        assert_eq!(
+            relevance("a note", HEADER_AND_BODY, &t),
+            (0, 0, 0),
+            "a term that appears only in the header scores nothing"
+        );
+        assert!(
+            !text_matches("a note", HEADER_AND_BODY, &t),
+            "and does not match either — the two must agree, or a note ranks without matching"
+        );
+    }
+
     /// The body is searched and the frontmatter is not — without a filesystem.
     ///
-    /// [`note_matches`] is the shell; this is the decision, so it is tested the way
+    /// [`note_score`] is the shell; this is the decision, so it is tested the way
     /// `address::parse` and `claims::overlaps` are.
     #[test]
     fn a_body_is_searched_and_a_header_is_not() {

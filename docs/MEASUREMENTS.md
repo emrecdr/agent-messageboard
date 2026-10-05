@@ -5412,3 +5412,51 @@ the rate. This is the machine sibling with the opposite sign: chosen to always s
 predicted the class and the class arrived through the door it did not name.
 
 Corrects the instrument D89 built and D148 and D151 extended. No decision is reversed by it.
+
+## M79 · Ranking recall costs 2 ms on the queries that were truncating, and nothing on the worst case
+
+**2026-09-11, two binaries against a copy of the real 195-note vault and board**, so the timing
+runs wrote nothing to the live ledger. `--origin probe` as well, for the reason the
+`probing-an-instrument` note gives: a diagnostic query that lands in the denominator is a cost the
+number charges.
+
+Interleaved rounds, n=30 each, **min / median ms**:
+
+| query | recency (256953d) | ranked | ranked, round 2 |
+|---|---|---|---|
+| saturating, `--limit 25` | 4.8 / 5.5 | 6.7 / 7.6 | 7.1 / 8.2 |
+| no match, reads every note | 6.7 / 8.0 | 6.6 / 7.6 | 6.7 / 8.3 |
+
+**The worst case does not move, and that is the whole argument for the over-fetch.** A query
+matching nothing already read every candidate, because the loop never filled — so ranking can only
+cost more on queries that *were* exiting early. Measured: **+1.9 to +2.3 ms** on a saturating
+`--limit 25`, and **−0.1 ms** (noise) on the full-vault case. A ranked query at 6.7 ms min is now
+cheaper than the no-match case that already existed at 6.7-6.8 ms, so nothing got slower than the
+slowest thing `recall` already did.
+
+### What this does not claim
+
+Folding the haystacks once rather than twice — `note_score` asked `text_matches` and then
+`relevance`, each lowercasing the whole body — is **strictly less work and below this harness's
+noise floor**. Round one put it at 8.3 -> 7.8 median and round two at 5.9 -> 6.4, which is a
+contradiction, not an improvement. It is kept because doing the same allocation twice per note is
+wrong on its own terms, not because it was measured to help. Quoting the 8.3 -> 7.8 figure would
+have been this file's two recorded single-noisy-run errors for a third time.
+
+The `--version` floor is unchanged at 2.8-3.1 ms, so the figures README publishes for startup are
+untouched.
+
+### The survivor, named rather than papered over
+
+Six hand-mutations, five red. `OCCURRENCE_CAP` changed from 8 to 9 **survives**, and so would any
+other value: the cap's *existence* is pinned (removing it reddens
+`a_long_note_repeating_a_term_cannot_outrank_a_note_titled_for_it`) but its value is a tuning
+constant with no behavioural claim attached, and the test that names it compares the constant
+against itself. Recorded here rather than closed with a test that would assert nothing.
+
+One mutation also caught a defect in this round's own test. Swapping `in_title` and `in_body` in
+the sort key survived the first fixture, because every row in it was `(k, 2, _)` with `k`
+descending — monotone under the exchange. Separating them needs `(2, 1)` ranked above `(1, 2)`,
+which is the only shape the two spellings order differently. **That is M77's finding recurring
+inside the test written two days after it**: a fixture that reaches the right branch on numbers
+where both operators agree.

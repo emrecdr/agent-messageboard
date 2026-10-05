@@ -43,7 +43,7 @@ amb send @ --subject "heads up" --body "starting on the capture path"
 amb claim src/capture/ --intent "two-tier capture"   # advisory; never blocks
 ```
 
-**Status: built and working.** 802 tests (804 on Linux), including multi-process concurrency and hook-safety
+**Status: built and working.** 808 tests (810 on Linux), including multi-process concurrency and hook-safety
 suites. `cargo test` runs them in about a second.
 
 ---
@@ -697,7 +697,7 @@ between commits, and scripts that scrape it get what they asked for.
 | `amb uninstall [--dry-run]` | Remove them, leaving other tools' hooks intact |
 | `amb memory observe --title T --files F --learned L` | Record what this session learned (needs `AMB_VAULT`). `--cites`, `--supersedes`, `--force`, `--same-as`, `--project` optional |
 | `amb memory cite <id>…` | Record that a note changed what you did, **without writing a new one**. `observe --cites` is the only other way to say so, and it needs something new to write down — a note that answered the question completely leaves nothing, so the receipt D59 reads never hears about its own best case |
-| `amb memory recall [query] [--file P] [--across-repos] [--project P] [--all-projects] [--limit N] [--origin O]` | Search **titles and note bodies** (D88), or ask what is known about one path. Every kind but `candidate`, which reaches you through `promote` instead |
+| `amb memory recall [query] [--file P] [--across-repos] [--project P] [--all-projects] [--limit N] [--origin O]` | Search **titles and note bodies** (D88), or ask what is known about one path. Results are **ranked**: terms in a title outrank terms in a body, and occurrences saturate so length cannot buy rank. Every kind but `candidate`, which reaches you through `promote` instead |
 | `amb memory derive <slug> --title T --note N` | Record that something was noticed again — the three-strikes ledger (D49) |
 | `amb memory candidates` | Candidates, and how close each is to being offered |
 | `amb memory promote <id> [--direct]` | Promote one candidate. One at a time, derivations shown, never writes without `--yes` (D49). `--direct` promotes on first sight, skipping the three-derivation ledger — still gated on `--yes` |
@@ -942,7 +942,7 @@ has no global default: `cargo` resolves only inside a directory containing `rust
 ```bash
 cargo build                      # debug
 cargo build --release            # bundled SQLite; ~15s cold
-cargo test                       # all 802 tests (804 on Linux)
+cargo test                       # all 808 tests (810 on Linux)
 cargo clippy --all-targets       # lint policy lives in Cargo.toml, not a CI flag
 cargo fmt                        # `cargo fmt --check` is what the gate below runs
 ./tools/verify.sh                # every gate check in one command — ~30s after a change
